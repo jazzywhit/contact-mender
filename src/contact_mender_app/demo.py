@@ -32,6 +32,7 @@ class DemoStore:
             _card("g4", "Farid", "Haddad", ["212.555.0106"]),
             _card("g5", "Grace", "Lin", [], ["grace@example.com"]),
             _card("g6", "Hugo", "Berg", ["912 34 56"]),
+            _card("g7", "Iris", "Novak", ["+1 999 555 0107"]),
         ]
         self.data = {"I": {c.id: c for c in icloud}, "G": {c.id: c for c in google}}
         self.state = {}

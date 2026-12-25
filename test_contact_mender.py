@@ -136,11 +136,11 @@ def test_normalize_eleven_digit_is_opt_in():
     ("442071838750", ["+442071838750"]),      # London; 442-071 cannot be a US number
     ("61755501001", ["61755501001"]),         # US + extension, or Australian landline
     ("999999999999", ["999999999999"]),
-    ("+44 7400 123456", ["+44 7400 123456"]),
+    ("+44 7400 123456", ["+447400123456"]),
     ("6175550100307", ["6175550100307"]),
     ("6175550100,,123#", ["6175550100,,123#"]),
     ("1-800-FLOWERS", ["1-800-FLOWERS"]),
-    ("+1 617 555 0100", ["+1 617 555 0100"]),
+    ("+1 617 555 0100", ["+16175550100"]),
     ("1 617 555 0100", ["1 617 555 0100"]),
 ])
 def test_clean_phone(raw, want):
@@ -168,6 +168,28 @@ def test_foreign_number_is_reported(w):
     assert not any(l.startswith("SKIP") for l in lines)
     w.settled()
     assert w.phones("I") == w.phones("G") == ["+447400123456"]
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("+34 612 345 678", "+34612345678"), ("0034 612 345 678", "+34612345678"),
+    ("011 44 7400 123456", "+447400123456"), ("+44 (0)20 7946 0958", "+442079460958"),
+    ("+44 20 7946 0958 ext 5", "+442079460958"), ("+39 06 6982 0000", "+390669820000"),
+    ("+16175550100", "+16175550100"),
+    # Not valid, or it would lose its meaning: left exactly as written.
+    ("+1 999", "+1 999"), ("+44 20 7946 0958,,123#", "+44 20 7946 0958,,123#"),
+    ("+1 800 FLOWERS", "+1 800 FLOWERS"), ("911", "911"),
+])
+def test_everything_is_standardized_by_the_phone_library(raw, want):
+    assert sc.clean_phone(raw, True) == [want]
+    assert sc.clean_phone(want, True) == [want]
+
+
+def test_reformatting_is_stable_and_invalid_numbers_are_listed(w):
+    w.s.seed("I", "Ann", "Lee", ["+34 612 345 678", "+1 999 555 0100"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["+34612345678"], ["ann@x.com"])
+    assert w.plan().invalid == [("Ann Lee", "+1 999 555 0100")]
+    w.settled()
+    assert w.phones("I") == ["+1 999 555 0100", "+34612345678"]
 
 
 def test_squashed_number_is_recognized_from_the_matching_card(w):
@@ -224,7 +246,7 @@ def test_first_sync_mirrors_and_normalizes(w):
     w.s.seed("G", "Bob", "Ray", ["+34 612345678"], ["bob@x.com"])
     w.settled()
     assert w.names("I") == w.names("G") == ["Ann Lee", "Bob Ray"]
-    assert w.phones("I") == w.phones("G") == ["+16175550118", "+34 612345678"]
+    assert w.phones("I") == w.phones("G") == ["+16175550118", "+34612345678"]
 
 
 def test_differently_formatted_numbers_match(w):
@@ -597,7 +619,7 @@ def test_apple_update_keeps_labels_and_untouched_values(apple):
     out = saved[0].updatedContacts()
     out = (out.allObjects() if hasattr(out, "allObjects") else out)[0]
     assert [(v.label(), v.value().stringValue()) for v in out.phoneNumbers()] == [
-        (apple.C.CNLabelPhoneNumberMobile, "+16175550118"), ("boat", "+34 612345678")]
+        (apple.C.CNLabelPhoneNumberMobile, "+16175550118"), ("boat", "+34612345678")]
     assert out.phoneNumbers()[1].identifier() == m.phoneNumbers()[1].identifier()
     assert [v.value() for v in out.emailAddresses()] == ["ann@x.com", "new@x.com"]
     assert out.organizationName() == "Acme" and out.givenName() == "Ann"

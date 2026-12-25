@@ -25,7 +25,7 @@ EXPLAIN = {
              "account is deleted from the other the next time you do this.",
 }
 TABS = {"add": "Add", "update": "Update", "delete": "Delete", "review": "Review",
-        "skipped": "Skipped"}
+        "skipped": "Check numbers"}
 CHANGE_TABS = ("add", "update", "delete")
 
 
@@ -64,8 +64,8 @@ class ContactMender(toga.App):
                                         on_change=self.direction_changed)
         self.prefer = toga.Selection(items=["Google", "iCloud"], width=110,
                                      on_change=self.options_changed)
-        self.eleven = toga.Switch("Add + to numbers like 1 617 555 0100", value=True,
-                                  on_change=self.options_changed)
+        self.standardize = toga.Switch("Standardize Phone Numbers (E164)", value=True,
+                                       on_change=self.options_changed)
         self.explain = toga.Label("", margin_top=6)
         self.options = toga.Box(direction=COLUMN, margin_top=14, children=[
             toga.Box(direction=ROW, children=[
@@ -73,7 +73,7 @@ class ContactMender(toga.App):
                 toga.Label("If job details differ, keep", margin_left=16, margin_right=6,
                            margin_top=3),
                 self.prefer,
-                toga.Box(flex=1), self.eleven]),
+                toga.Box(flex=1), self.standardize]),
             self.explain])
 
         self.tables = {}
@@ -125,7 +125,7 @@ class ContactMender(toga.App):
 
     def set_busy(self, busy, text=None):
         self.busy = busy
-        for w in (self.scan_button, self.direction, self.prefer, self.eleven,
+        for w in (self.scan_button, self.direction, self.prefer, self.standardize,
                   self.toggle_button, *self.account_pickers.values()):
             w.enabled = not busy
         self.progress.style.visibility = "visible" if busy else "hidden"
@@ -231,7 +231,7 @@ class ContactMender(toga.App):
             self.show(self.footer, False)
             return
         try:
-            self.plan = self.session.plan(chosen, self.prefer.value.lower(), self.eleven.value)
+            self.plan = self.session.plan(chosen, self.prefer.value.lower(), self.standardize.value)
         except Exception as exc:
             self.plan = None
             await self.fail(exc)

@@ -22,7 +22,7 @@ Everything is started by you; the app never runs in the background.
 Try it with made-up contacts, or build the real app (needs [Briefcase](https://briefcase.readthedocs.io)):
 
 ```bash
-briefcase dev -- --demo
+./dev.sh --demo
 ```
 
 ```bash
@@ -124,8 +124,11 @@ then stop and start the job.
 
 ## How it decides
 
-- **Phone numbers:** only valid 10-digit US/Canada-style numbers change. Numbers with `+`,
-  Spanish 9-digit numbers, short codes and comma dial codes (`,,123#`) are left alone.
+- **Phone numbers:** written in the international E.164 format, using Google's phone library.
+  `(617) 555-0100` becomes `+16175550100` and `+34 612 345 678` becomes `+34612345678`.
+  Left alone: Spanish 9-digit numbers without `+34`, short codes, comma dial codes (`,,123#`)
+  and numbers spelled with letters. Numbers the library says are not valid are listed for you
+  to check. In the app, one switch turns all of this off.
 - **Foreign numbers without a `+`:** `447400123456` becomes `+447400123456` if Google's phone
   library says it is valid. Each one gets a `REVIEW` line. If it could also be a US number
   with an extension, only foreign mobiles are changed.

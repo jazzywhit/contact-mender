@@ -1,12 +1,11 @@
 [tool.briefcase]
-project_name = "Contact Mender"
+project_name = "contact-mender"
 bundle = "io.github.jazzywhit"
 version = "0.1.0"
 url = "https://github.com/jazzywhit/contact-mender"
 license = "MIT"
 license-files = ["LICENSE"]
-author = "jazzywhit"
-author_email = "jazzywhit@users.noreply.github.com"
+authors = [{name = "jazzywhit", email = "jazzywhit@users.noreply.github.com"}]
 
 [tool.briefcase.app.contact-mender-app]
 formal_name = "Contact Mender"

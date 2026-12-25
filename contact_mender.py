@@ -98,6 +98,36 @@ def foreign_number(raw):
     return None
 
 
+def _parse_international(raw):
+    """Parse a number that has its country code: +, 00, or 011 as dialed from the US.
+
+    Returns None for anything else, including dial codes with pauses and numbers
+    spelled with letters, which would lose their meaning as plain digits.
+    """
+    text = re.sub(r"^(?:00|011)(?=[1-9])", "+", _FORMATTING.sub("", raw))
+    if not text.startswith("+") or re.search(r"[,;*]", text):
+        return None
+    try:
+        number = phonenumbers.parse(text)
+    except phonenumbers.NumberParseException:
+        return None
+    return number if text[1:].isdecimal() or number.extension else None
+
+
+def standard_number(raw):
+    """Return the E.164 form of a valid international number, else None."""
+    number = _parse_international(raw)
+    if number is None or not phonenumbers.is_valid_number(number):
+        return None
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+
+
+def is_invalid(raw):
+    """True for a plain international number that Google's phone library rejects."""
+    text = _FORMATTING.sub("", raw)
+    return bool(re.fullmatch(r"\+[0-9]+", text)) and standard_number(raw) is None
+
+
 def _us_match(text):
     text = re.sub(r"[\u2010-\u2015\u2212]", "-", text)
     text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", "", text)
@@ -120,7 +150,7 @@ def clean_phone(raw, eleven=False, squashed=None):
     if m and m.group("tail"):
         return ["+1" + "".join(m.group(1, 2, 3))]
     known = (squashed or {}).get(_FORMATTING.sub("", raw))
-    return known or [foreign_number(raw) or raw]
+    return known or [standard_number(raw) or foreign_number(raw) or raw]
 
 
 def find_squashed(contacts):
@@ -141,8 +171,8 @@ def find_squashed(contacts):
 def phone_key(raw):
     """Key for comparing numbers only. It is never written to a contact."""
     s = normalize_phone(_FORMATTING.sub("", raw), eleven=True)
-    if s.startswith("00"):
-        return "+" + s[2:]
+    if re.match(r"(?:00|011)[1-9]", s):
+        return "+" + s[2 if s.startswith("00") else 3:]
     if _SPANISH.fullmatch(s):
         return "+34" + s
     return s.lower()
@@ -151,7 +181,7 @@ def phone_key(raw):
 def lacks_country_code(raw):
     """True for a full-length number with no '+', '00' or leading US 1."""
     digits = _FORMATTING.sub("", raw)
-    return (len(re.sub(r"\D", "", digits)) >= 7 and not digits.startswith(("+", "00"))
+    return (len(re.sub(r"\D", "", digits)) >= 7 and not digits.startswith(("+", "00", "011"))
             and normalize_phone(raw, eleven=True) == raw)
 
 
@@ -425,6 +455,7 @@ class Plan:
     disagreements: int = 0  # fields decided by the preferred account
     separate: int = 0  # likely duplicates; reported as a count, never merged
     no_code: list = field(default_factory=list)  # (name, number) left without a country code
+    invalid: list = field(default_factory=list)  # (name, number) the phone library rejects
 
     @property
     def deletes(self):
@@ -438,7 +469,8 @@ class Plan:
 def _normalized(c, eleven, squashed=None):
     """Fix the phone numbers. A repaired number already on the card is not repeated."""
     cleaned = [(i, clean_phone(i.value, eleven, squashed)) for i in c.phones]
-    simple = lambda i, values: values == [normalize_phone(i.value, eleven)]
+    # Only the way it is written changes, so it cannot repeat another number by mistake.
+    simple = lambda i, values: [phone_key(v) for v in values] == [phone_key(i.value)]
     seen = {phone_key(v[0]) for i, v in cleaned if simple(i, v)}
     phones = []
     for i, values in cleaned:
@@ -488,8 +520,9 @@ def _add_missing_extras(target, source):
     return out
 
 
-def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=TWO_WAY):
-    """Work out every change.
+def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=TWO_WAY,
+               standardize=True):
+    """Work out every change. With standardize off, no phone number is rewritten.
 
     One-way ("to-google" or "to-icloud") only ever writes to the target. It adds and
     fills in, never deletes, and neither reads nor needs the sync state.
@@ -502,18 +535,22 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
             raise SyncError(f"{LABEL[side]} returned no contacts, but earlier runs saw some. "
                             "The account may be signed out or still loading. Nothing was changed.")
     squashed = find_squashed([*icloud, *google])
-    norm = {s: {i: _normalized(c, eleven, squashed) for i, c in raw[s].items()} for s in SIDES}
-    skipped = 0 if eleven else sum(
+    norm = {s: {i: _normalized(c, eleven, squashed) if standardize else c
+                for i, c in raw[s].items()} for s in SIDES}
+    skipped = 0 if eleven or not standardize else sum(
         normalize_phone(i.value, True) != normalize_phone(i.value)
         for s in SIDES for c in raw[s].values() for i in c.phones)
 
     no_code = sorted({(c.display, i.value) for s in SIDES for c in norm[s].values()
-                      for i in c.phones if lacks_country_code(i.value)})
+                      for i in c.phones if standardize and lacks_country_code(i.value)})
+
+    invalid = sorted({(c.display, i.value) for s in SIDES for c in norm[s].values()
+                      for i in c.phones if standardize and is_invalid(i.value)})
 
     plans, warnings, disagreements, repaired = [], [], 0, set()
     for name, number, fixed in sorted({
             (c.display, i.value, foreign_number(i.value)) for s in SIDES for c in raw[s].values()
-            for i in c.phones if foreign_number(i.value)
+            for i in c.phones if standardize and foreign_number(i.value)
             and clean_phone(i.value, eleven, squashed) == [foreign_number(i.value)]}):
         region = phonenumbers.region_code_for_number(phonenumbers.parse(fixed))
         warnings.append(f"{name}: {number} read as a foreign number ({region}) -> {fixed}")
@@ -523,8 +560,9 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
     def pair_up(a, b, entry=None):
         nonlocal disagreements
         known = a.phone_keys | b.phone_keys
-        (a, fixed_a), (b, fixed_b) = _unsquash(a, known), _unsquash(b, known)
-        repaired.update(fixed_a, fixed_b)
+        if standardize:
+            (a, fixed_a), (b, fixed_b) = _unsquash(a, known), _unsquash(b, known)
+            repaired.update(fixed_a, fixed_b)
         e = entry or {}
         settle = e.get("wrote", {})
         na, nb, conflicts = merge(a, b, e.get("base_icloud"), e.get("base_google"),
@@ -574,7 +612,7 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
                            emails=[replace(i, uid="") for i in c.emails])
             plans.append(PairPlan(old, {side: old[side] if target else c, other: copy}))
     no_code = [(name, number) for name, number in no_code if number not in repaired]
-    return Plan(plans, warnings, skipped, disagreements, separate, no_code)
+    return Plan(plans, warnings, skipped, disagreements, separate, no_code, invalid)
 
 
 def describe(old, new):
@@ -620,6 +658,9 @@ def report(plan, emit, dry_run=False):
                 for i in p.old[side].phones:
                     if foreign_number(i.value) and after.get(i.uid) == foreign_number(i.value):
                         counts[f"Foreign numbers to give + in {LABEL[side]}"] += 1
+                    elif standard_number(i.value) and after.get(i.uid) == standard_number(i.value):
+                        if after[i.uid] != i.value:
+                            counts[f"Phone numbers to reformat in {LABEL[side]}"] += 1
                     elif clean_phone(i.value) != [normalize_phone(i.value)] or (
                             i.uid in after and after[i.uid] != normalize_phone(i.value, True)):
                         counts[f"Extensions to fix in {LABEL[side]}"] += 1
@@ -630,8 +671,11 @@ def report(plan, emit, dry_run=False):
     if dry_run:
         for name, number in plan.no_code:
             emit(f"SKIP    {name}: {number} has no country code but was not recognized")
+        for name, number in plan.invalid:
+            emit(f"CHECK   {name}: {number} is not a valid phone number")
     emit("Summary")
     for title in ("Phone numbers to give +1 in", "Foreign numbers to give + in",
+                  "Phone numbers to reformat in",
                   "Extensions to fix in", "Contacts to add to", "Contacts to update in",
                   "Contacts to delete from"):
         for side in SIDES:
@@ -639,6 +683,7 @@ def report(plan, emit, dry_run=False):
     emit(f"  {'Items to review':<38}{len(plan.warnings):>6}")
     emit(f"  {'Possible duplicates left separate':<38}{plan.separate:>6}")
     emit(f"  {'Numbers left without a country code':<38}{len(plan.no_code):>6}")
+    emit(f"  {'Numbers that are not valid':<38}{len(plan.invalid):>6}")
     if plan.skipped_eleven:
         emit(f"  {plan.skipped_eleven} number(s) look like 1XXXXXXXXXX with no '+'. "
              "Use --fix-11-digit to correct those too.")

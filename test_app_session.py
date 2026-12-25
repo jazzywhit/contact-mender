@@ -19,7 +19,7 @@ def s():
 
 def test_scan_reports_facts_and_writes_nothing(s):
     f = s.facts
-    assert (f.icloud, f.google, f.both, f.only_icloud, f.only_google) == (6, 6, 2, 4, 4)
+    assert (f.icloud, f.google, f.both, f.only_icloud, f.only_google) == (6, 7, 2, 4, 5)
     assert f.possible_duplicates == 1  # Matt / Matthew
     assert s.store.backups == 0
 
@@ -40,9 +40,25 @@ def test_one_way(s, direction, target, other):
 def test_two_way(s):
     assert s.apply(s.plan("two-way", "google", True), "two-way") == 0
     f = s.scan()
-    assert f.both == f.icloud == f.google == 10
+    assert f.both == f.icloud == f.google == 11
     assert not totals(s.plan("two-way", "google", True))
     assert s.store.state["pairs"]
+
+
+@pytest.mark.parametrize("direction", ["to-google", "to-icloud", "two-way"])
+def test_standardizing_off_rewrites_no_number(s, direction):
+    before = {i.uid: i.value for box in s.store.data.values() for c in box.values()
+              for i in c.phones}
+    plan = s.plan(direction, "google", False)
+    assert not plan.no_code and not any("foreign" in w for w in plan.warnings)
+    for p in plan.pairs:
+        for side in engine.SIDES:
+            if p.new[side]:
+                assert {i.value for i in p.new[side].phones} <= set(before.values())
+                assert all(before[i.uid] == i.value for i in p.new[side].phones if i.uid)
+    assert s.apply(plan, direction) == 0
+    s.scan()
+    assert not totals(s.plan(direction, "google", False))
 
 
 def test_left_out_contact_is_not_written(s):

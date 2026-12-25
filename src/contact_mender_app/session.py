@@ -21,15 +21,15 @@ class Facts:
     possible_duplicates: int
 
     def lines(self):
-        numbers = "1 phone number needs" if self.numbers_to_fix == 1 else (
-            f"{self.numbers_to_fix:,} phone numbers need")
+        numbers = "1 phone number needs standardizing" if self.numbers_to_fix == 1 else (
+            f"{self.numbers_to_fix:,} phone numbers need standardizing")
         duplicates = "1 possible duplicate" if self.possible_duplicates == 1 else (
             f"{self.possible_duplicates:,} possible duplicates")
         return [
             f"iCloud has {self.icloud:,} contacts and Google has {self.google:,}.",
             f"{self.both:,} are in both. {self.only_icloud:,} are only in iCloud and "
             f"{self.only_google:,} are only in Google.",
-            f"{numbers} fixing. {duplicates} will be left alone.",
+            f"{numbers}. {duplicates} will be left alone.",
         ]
 
 
@@ -89,13 +89,13 @@ class Session:
                 for side in self.cards for c in side for i in c.phones),
             possible_duplicates=plan.separate)
 
-    def plan(self, direction, prefer, fix_eleven):
+    def plan(self, direction, prefer, standardize):
         state, cards = {}, self.cards
         if direction == TWO_WAY:
             state = self._read_state(self.containers)
             # Extras are only used for a one-way copy.
             cards = [[replace(c, extras={}) for c in side] for side in cards]
-        return engine.build_plan(*cards, state, fix_eleven, prefer, direction)
+        return engine.build_plan(*cards, state, True, prefer, direction, standardize)
 
     def apply(self, plan, direction, progress=lambda done, total: None):
         """Back up, then write. Returns the number of contacts that failed."""
@@ -137,6 +137,8 @@ def rows(plan):
         out["review"].append({"name": name, "change": detail})
     out["skipped"] = [{"name": n, "change": f"{number}: country not recognized"}
                       for n, number in plan.no_code]
+    out["skipped"] += [{"name": n, "change": f"{number}: not a valid phone number, please check"}
+                       for n, number in plan.invalid]
     return out
 
 
