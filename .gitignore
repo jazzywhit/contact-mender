@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+
+# Never commit contact data
+*.vcf
+*.abbu
+*.log
+.contact_mender_*

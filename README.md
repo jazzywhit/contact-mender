@@ -1,0 +1,149 @@
+# contact-mender
+
+> **Early version.** The logic is well tested on fake contacts, but the sync has not yet been
+> proven on real accounts. It changes your contacts and has no undo command, so make your own
+> backup first and read the preview carefully.
+
+Adds `+1` to US phone numbers that lack a country code, and keeps the iCloud and
+Google accounts in macOS Contacts matched. It runs hourly on your Mac and needs no
+Google or Apple API setup.
+
+**Running the script by hand only previews.** It lists the changes it would make and ends
+with a summary. It changes contacts only when you add `--apply`.
+
+## Before you start
+
+- In System Settings > Internet Accounts, **Contacts** must be on for both iCloud and Google.
+- In Contacts.app, choose **File > Export > Contacts Archive** and keep the file. This is
+  the only backup that includes your **notes** (see Limits).
+- You need Python 3.10+ (or `uv`) and Apple's command line tools (`xcode-select --install`).
+  The `python3` that comes with macOS is too old; the installer looks for a newer one.
+
+## Setup
+
+Use **Terminal.app** for these steps.
+
+1. Install. This creates the virtual environment, but reads no contacts and starts nothing.
+   Run it again after every update.
+
+   ```bash
+   git clone https://github.com/jazzywhit/contact-mender.git && cd contact-mender && ./install.sh
+   ```
+
+2. Preview. macOS asks to let Terminal use your contacts; allow full access.
+
+   ```bash
+   ~/Library/Application\ Support/ContactMender/venv/bin/python ~/Library/Application\ Support/ContactMender/contact_mender.py
+   ```
+
+   Read the summary and the `REVIEW` lines, and fix anything odd in Contacts before continuing. If the
+   accounts are not recognized, the message explains how to choose them.
+
+3. Run the first sync. It backs up both accounts, then writes. The first sync never deletes.
+
+   ```bash
+   ~/Library/Application\ Support/ContactMender/venv/bin/python ~/Library/Application\ Support/ContactMender/contact_mender.py --apply
+   ```
+
+4. Give the background app its own permission. Allow full access when asked.
+
+   ```bash
+   open -W ~/Applications/ContactMender.app --args --request-access
+   ```
+
+5. Start the hourly job. It also runs at login.
+
+   ```bash
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.jazzywhit.contact-mender.plist
+   ```
+
+6. Check the log.
+
+   ```bash
+   tail -n 20 ~/Library/Logs/contact-mender.log
+   ```
+
+If permission was refused, turn it on in System Settings > Privacy & Security > Contacts.
+To be asked again, run `tccutil reset AddressBook io.github.jazzywhit.contact-mender` and repeat step 4.
+
+## Everyday commands
+
+Run now:
+
+```bash
+launchctl kickstart gui/$(id -u)/io.github.jazzywhit.contact-mender
+```
+
+Stop the hourly job:
+
+```bash
+launchctl bootout gui/$(id -u)/io.github.jazzywhit.contact-mender
+```
+
+| Option | What it does |
+|---|---|
+| none, or `--dry-run` | Previews the changes with a summary; writes nothing to Contacts |
+| `--apply` | Makes the changes. The hourly job uses this |
+| `--backup-only` | Backs up both accounts and stops |
+| `--list-accounts` | Lists the accounts, with sample names |
+| `--set-accounts ICLOUD_ID GOOGLE_ID` | Chooses the accounts by hand |
+| `--prefer icloud` or `--prefer google` | Chooses whose values to keep when the accounts disagree |
+| `--fix-11-digit` | Also turns `1 617 555 0118` into `+16175550118` |
+| `--max-deletes N` | With `--apply`, allows up to N deletions in one run (default 10) |
+
+To use an option on every hourly run, add each word as its own `<string>` to `ProgramArguments` in the installed plist,
+then stop and start the job.
+
+## How it decides
+
+- **Phone numbers:** only valid 10-digit US/Canada-style numbers change. Numbers with `+`,
+  Spanish 9-digit numbers, short codes and comma dial codes (`,,123#`) are left alone.
+- **Foreign numbers without a `+`:** `447400123456` becomes `+447400123456` if Google's phone
+  library says it is valid. Each one gets a `REVIEW` line. If it could also be a US number
+  with an extension, only foreign mobiles are changed.
+- **Extensions:** `(617) 555-0100 x307` becomes `+16175550100`. The extension is removed for
+  good, because Google squashes it into the number (`6175550100307`). Squashed copies are
+  repaired only if the readable version exists in either account. Two numbers in one field
+  become two entries. The preview shows every change, and the backup keeps the originals.
+- **Matching:** a shared phone or email, with compatible names; or an exact name that is
+  unique in both accounts and at least two words long. People with different names who share a number stay separate.
+  Fixing duplicates is not supported; the summary only counts the likely ones.
+- **Edits:** names, phones, emails, nickname, company, department and job title sync both
+  ways. If both sides have a different company, department, job title or nickname, the
+  account you choose with `--prefer` wins for every contact in that run. Without it,
+  `--apply` asks you once. The hourly job cannot ask, so it keeps iCloud unless you add
+  `--prefer` to its options. For names, the fuller one wins.
+- **Deletions:** deleting a synced card in one account deletes it in the other, unless the
+  other card was edited since the last sync.
+- **Safety stops:** nothing is written if an account is suddenly empty, more than 10
+  deletions are planned, or Contacts access is only partial.
+
+## Backups
+
+Each run that will change something first saves both accounts to
+`~/.contact_mender_backups/<date>/` as `.vcf` files, including photos but not notes. The
+first backup and the latest 30 are kept. To restore, open the `.vcf` in Contacts.
+
+Backups, the state file (`~/.contact_mender_state.json`) and the log contain contact details.
+They are readable only by your Mac user.
+
+## Limits
+
+- **Notes are not synced, copied or backed up.** Apple only lets specially approved apps
+  read them. If a card is deleted by the sync, its note goes too.
+- Photos, addresses, birthdays, links and labels are copied when a card is created in the
+  other account. Later changes to them are not synced.
+- With both accounts on your iPhone, each person has two cards. iOS usually links them. To
+  avoid duplicates, turn off Contacts for one account on the phone.
+
+## Tests
+
+The tests use fake contacts only.
+
+```bash
+~/Library/Application\ Support/ContactMender/venv/bin/python -m pip install pytest && ~/Library/Application\ Support/ContactMender/venv/bin/python -m pytest
+```
+
+## License
+
+[MIT](LICENSE)

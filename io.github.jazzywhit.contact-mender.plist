@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: install.sh replaces __HOME__ with your home folder. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>io.github.jazzywhit.contact-mender</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/Applications/ContactMender.app/Contents/MacOS/ContactMender</string>
+        <string>--apply</string>
+        <string>--scheduled</string>
+    </array>
+    <key>AssociatedBundleIdentifiers</key><string>io.github.jazzywhit.contact-mender</string>
+    <key>RunAtLoad</key><true/>
+    <key>StartInterval</key><integer>3600</integer>
+    <key>ProcessType</key><string>Background</string>
+    <key>StandardErrorPath</key><string>__HOME__/Library/Logs/contact-mender.err.log</string>
+</dict>
+</plist>
