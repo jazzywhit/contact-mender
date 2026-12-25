@@ -4,8 +4,35 @@
 > proven on real accounts. It changes your contacts and has no undo command, so make your own
 > backup first and read the preview carefully.
 
+Fixes phone numbers and reconciles the iCloud and Google accounts in macOS Contacts. Use the
+app, or the command line version described below.
+
+## The app
+
+Everything is started by you; the app never runs in the background.
+
+1. **Scan** reads both accounts and shows a summary. It changes nothing.
+2. **Choose** what to do:
+   - **Copy iCloud into Google**, or **Copy Google into iCloud**: adds missing people and fills in
+     missing details, including addresses, birthdays and photos. The other account is only read.
+   - **Two-way**: makes both the same. After the first sync, deletions carry over too.
+3. **Look through** the changes and leave out any contact you don't want changed.
+4. **Apply** asks you to confirm, backs up both accounts, then writes.
+
+Try it with made-up contacts, or build the real app (needs [Briefcase](https://briefcase.readthedocs.io)):
+
+```bash
+briefcase dev -- --demo
+```
+
+```bash
+briefcase build macOS && open "build/contact-mender-app/macos/app/Contact Mender.app"
+```
+
+## The command line version
+
 Adds `+1` to US phone numbers that lack a country code, and keeps the iCloud and
-Google accounts in macOS Contacts matched. It runs hourly on your Mac and needs no
+Google accounts in macOS Contacts matched. It can run hourly on your Mac and needs no
 Google or Apple API setup.
 
 **Running the script by hand only previews.** It lists the changes it would make and ends
@@ -88,6 +115,7 @@ launchctl bootout gui/$(id -u)/io.github.jazzywhit.contact-mender
 | `--list-accounts` | Lists the accounts, with sample names |
 | `--set-accounts ICLOUD_ID GOOGLE_ID` | Chooses the accounts by hand |
 | `--prefer icloud` or `--prefer google` | Chooses whose values to keep when the accounts disagree |
+| `--direction to-google` or `to-icloud` | Copies one way and never changes the other account |
 | `--fix-11-digit` | Also turns `1 617 555 0118` into `+16175550118` |
 | `--max-deletes N` | With `--apply`, allows up to N deletions in one run (default 10) |
 
@@ -141,7 +169,7 @@ They are readable only by your Mac user.
 The tests use fake contacts only.
 
 ```bash
-~/Library/Application\ Support/ContactMender/venv/bin/python -m pip install pytest && ~/Library/Application\ Support/ContactMender/venv/bin/python -m pytest
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt toga pytest && .venv/bin/python -m pytest
 ```
 
 ## License

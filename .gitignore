@@ -8,3 +8,7 @@ __pycache__/
 *.abbu
 *.log
 .contact_mender_*
+build/
+dist/
+logs/
+.briefcase/

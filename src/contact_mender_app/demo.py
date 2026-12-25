@@ -1,0 +1,78 @@
+"""Made-up accounts for trying the app without touching real contacts."""
+import time
+from dataclasses import replace
+
+from contact_mender import Contact, Item
+
+
+def _card(cid, given, family, phones=(), emails=(), **kw):
+    return Contact(id=cid, name=("", given, "", family, ""),
+                   phones=[Item(p, "", f"{cid}p{n}") for n, p in enumerate(phones)],
+                   emails=[Item(e, "", f"{cid}e{n}") for n, e in enumerate(emails)], **kw)
+
+
+class DemoStore:
+    delay = 0.02
+
+    def __init__(self):
+        icloud = [
+            _card("i1", "Ada", "Moreno", ["(617) 555-0101"], organization="Old Mill Bakery",
+                  extras={"postalAddresses": ("1 main st boston",), "imageData": ("photo",)}),
+            _card("i2", "Ben", "Okafor", ["617-555-0102 x307"], ["ben@example.com"]),
+            _card("i3", "Chloe", "Park", ["447400123456"]),
+            _card("i4", "Dev", "Rao", ["1 617 555 0104"]),
+            _card("i5", "Matt", "Silva", ["6175550105"]),
+            _card("i6", "Elena", "Ruiz", ["+34 612 345 678"], extras={"birthday": ("1984/5/2",)}),
+        ]
+        google = [
+            _card("g1", "Ada", "Moreno", ["6175550101"], ["ada@example.com"],
+                  organization="Harbor Bakery"),
+            _card("g2", "Ben", "Okafor", ["6175550102307"]),
+            _card("g3", "Matthew", "Silva", ["6175550105"]),
+            _card("g4", "Farid", "Haddad", ["212.555.0106"]),
+            _card("g5", "Grace", "Lin", [], ["grace@example.com"]),
+            _card("g6", "Hugo", "Berg", ["912 34 56"]),
+        ]
+        self.data = {"I": {c.id: c for c in icloud}, "G": {c.id: c for c in google}}
+        self.state = {}
+        self.backups = 0
+        self._next = 100
+
+    def ensure_access(self):
+        pass
+
+    def containers(self):
+        return [("I", "iCloud", 3), ("G", "Google", 3)]
+
+    def load(self, cid, extras=False):
+        return [c if extras else replace(c, extras={}) for c in self.data[cid].values()]
+
+    def backup(self, containers):
+        self.backups += 1
+
+    def _keep(self, box, cid, card):
+        def named(items, kind):
+            return [replace(i, uid=f"{cid}{kind}{n}") for n, i in enumerate(items)]
+        self.data[box][cid] = replace(card, id=cid, phones=named(card.phones, "p"),
+                                      emails=named(card.emails, "e"))
+        time.sleep(self.delay)
+
+    def add(self, new, source_id, container_id):
+        self._next += 1
+        cid = f"n{self._next}"
+        self._keep(container_id, cid, new)
+        return cid
+
+    def update(self, old, new, source_id=None):
+        box = next(b for b in self.data if old.id in self.data[b])
+        self._keep(box, old.id, new)
+
+    def delete(self, old):
+        for cards in self.data.values():
+            cards.pop(old.id, None)
+
+    def save_state(self, state):
+        self.state = state
+
+    def read_state(self, containers):
+        return self.state

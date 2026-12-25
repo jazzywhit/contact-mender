@@ -40,7 +40,7 @@ class FakeStore:
         if c.display in self.fail_on:
             raise RuntimeError("simulated failure")
 
-    def update(self, old, new):
+    def update(self, old, new, source_id=None):
         self._check(new)
         box = next(b for b in self.data if old.id in self.data[b])
         self.data[box][old.id] = self._stored(self.on_write(new), old.id)
@@ -168,6 +168,24 @@ def test_foreign_number_is_reported(w):
     assert not any(l.startswith("SKIP") for l in lines)
     w.settled()
     assert w.phones("I") == w.phones("G") == ["+447400123456"]
+
+
+def test_squashed_number_is_recognized_from_the_matching_card(w):
+    """Even when the readable version is long gone."""
+    w.s.seed("I", "Ann", "Lee", ["+16175550100", "+16175550199"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100307", "61755501006175550199", "447400123456"],
+             ["ann@x.com"])
+    assert not w.plan().no_code
+    w.settled()
+    assert w.phones("I") == w.phones("G") == ["+16175550100", "+16175550199", "+447400123456"]
+
+
+def test_unknown_second_number_is_not_dropped(w):
+    w.s.seed("I", "Ann", "Lee", ["+16175550100"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["61755501006175550199"], ["ann@x.com"])
+    assert w.plan().no_code
+    w.settled()
+    assert "61755501006175550199" in w.phones("I")
 
 
 def test_stripped_number_already_on_card_is_not_repeated(w):
@@ -371,7 +389,7 @@ class RunStore(FakeStore):
     backups = 0
     ensure_access = lambda self: None
     containers = lambda self: [("I", "iCloud", 3), ("G", "Google", 3), ("L", "On My Mac", 1)]
-    load = lambda self, cid: list(self.data[cid].values())
+    load = lambda self, cid, extras=False: list(self.data[cid].values())
 
     def backup(self, containers):
         self.backups += 1
@@ -454,6 +472,65 @@ def test_scheduled_run_never_asks(paths, monkeypatch):
     assert {c.organization for b in "IG" for c in s.data[b].values()} == {"C"}
 
 
+def snapshot(s, box):
+    return json.dumps(s.data[box], default=lambda c: c.__dict__, sort_keys=True)
+
+
+@pytest.mark.parametrize("direction,src,dst", [("to-google", "I", "G"), ("to-icloud", "G", "I")])
+def test_one_way_only_writes_to_the_target(paths, direction, src, dst):
+    s = RunStore()
+    s.seed(src, "Ann", "Lee", ["617-555-0100"], ["ann@x.com"], organization="Src Co",
+           extras={"postalAddresses": ("1 main st",), "imageData": ("photo",)})
+    s.seed(dst, "Ann", "Lee", ["6175550100"], organization="Dst Co",
+           extras={"postalAddresses": ("2 side st",), "birthday": ("1980/1/2",)})
+    s.seed(src, "Bob", "Ray", ["617-555-0101"])
+    s.seed(dst, "Cat", "Poe", ["617-555-0102 x5"])
+    before = snapshot(s, src)
+    argv = ["--direction", direction, "--prefer", {"I": "icloud", "G": "google"}[dst]]
+    go(s, *argv)
+    assert snapshot(s, src) == before and not s.backups
+    go(s, "--apply", *argv)
+    assert snapshot(s, src) == before  # the old account is never touched
+    assert s.backups == 1 and not sc.STATE_PATH.exists()
+    out = {c.display: c for c in s.data[dst].values()}
+    assert set(out) == {"Ann Lee", "Bob Ray", "Cat Poe"}
+    ann = out["Ann Lee"]
+    assert ann.organization == "Dst Co" and ann.emails[0].value == "ann@x.com"
+    assert ann.extras == {"postalAddresses": ("2 side st", "1 main st"),
+                          "imageData": ("photo",), "birthday": ("1980/1/2",)}
+    assert out["Cat Poe"].phones[0].value == "+16175550102"
+    go(s, "--apply", *argv)
+    assert s.backups == 1  # nothing left to do
+
+
+def test_one_way_after_two_way_never_deletes(paths):
+    s = RunStore()
+    s.seed("I", "Ann", "Lee", ["6175550100"])
+    s.seed("I", "Bob", "Ray", ["6175550101"])
+    go(s, "--apply")
+    s.data["G"].popitem()
+    go(s, "--apply", "--direction", "to-google")
+    assert len(s.data["I"]) == len(s.data["G"]) == 2
+    go(s, "--apply")  # the two-way sync picks up again without a deletion
+    assert len(s.data["I"]) == len(s.data["G"]) == 2
+
+
+def test_skipped_changes_are_left_for_next_time(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.s.seed("I", "Bob", "Ray", ["6175550101"])
+    w.settled()
+    g = next(i for i, c in w.s.data["G"].items() if c.display == "Ann Lee")
+    del w.s.data["G"][g]
+    plan = w.plan()
+    assert len(plan.deletes) == 1
+    for p in plan.pairs:
+        p.skip = True
+    assert not plan.has_changes
+    sc.apply_plan(plan, w.s, CONTAINERS, w._save)
+    assert w.names("I") == ["Ann Lee", "Bob Ray"]
+    assert len(w.plan().deletes) == 1  # still offered, not forgotten
+
+
 def test_background_mode_must_be_explicit():
     with pytest.raises(SystemExit):
         sc.parse_args(["--scheduled"])
@@ -524,6 +601,37 @@ def test_apple_update_keeps_labels_and_untouched_values(apple):
     assert out.phoneNumbers()[1].identifier() == m.phoneNumbers()[1].identifier()
     assert [v.value() for v in out.emailAddresses()] == ["ann@x.com", "new@x.com"]
     assert out.organizationName() == "Acme" and out.givenName() == "Ann"
+
+
+def test_apple_update_fills_in_missing_details(apple):
+    C, source = apple.C, apple_card(apple.C)
+    b = C.NSDateComponents.alloc().init() if hasattr(C, "NSDateComponents") else None
+    if b is not None:
+        b.setMonth_(3)
+        b.setDay_(4)
+        source.setBirthday_(b)
+    target = C.CNMutableContact.alloc().init()
+    target.setGivenName_("Ann")
+    addr = C.CNMutablePostalAddress.alloc().init()
+    addr.setStreet_("1 Main St.")
+    addr.setCity_("Boston")
+    target.setPostalAddresses_([C.CNLabeledValue.labeledValueWithLabel_value_("home", addr)])
+    old, src = apple._to_contact(target), apple._to_contact(source)
+    old.extras, src.extras = apple._extras(target), apple._extras(source)
+    assert src.extras["imageData"] == ("photo",) and src.extras["postalAddresses"] == ("madrid",)
+    if b is not None:
+        assert src.extras["birthday"] == ("-/3/4",)
+    new = replace(old, extras=sc._add_missing_extras(old, src))
+    assert "add address" in sc.describe(old, new) and "add photo" in sc.describe(old, new)
+    saved = []
+    apple._save, apple._full_card = saved.append, lambda cid: source
+    apple.update(old, new, src.id)
+    out = saved[0].updatedContacts()
+    out = (out.allObjects() if hasattr(out, "allObjects") else out)[0]
+    assert [v.value().city() for v in out.postalAddresses()] == ["Boston", "Madrid"]
+    assert bytes(out.imageData()) == bytes(source.imageData())
+    if b is not None:
+        assert (out.birthday().month(), out.birthday().day()) == (3, 4)
 
 
 def test_apple_copy_carries_extra_fields(apple):

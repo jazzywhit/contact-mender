@@ -1,0 +1,24 @@
+[tool.briefcase]
+project_name = "Contact Mender"
+bundle = "io.github.jazzywhit"
+version = "0.1.0"
+url = "https://github.com/jazzywhit/contact-mender"
+license = "MIT"
+license-files = ["LICENSE"]
+author = "jazzywhit"
+author_email = "jazzywhit@users.noreply.github.com"
+
+[tool.briefcase.app.contact-mender-app]
+formal_name = "Contact Mender"
+description = "Fix phone numbers and reconcile iCloud and Google contacts"
+sources = ["src/contact_mender_app", "contact_mender.py"]
+requires = ["pyobjc-framework-Contacts", "phonenumbers"]
+
+[tool.briefcase.app.contact-mender-app.macOS]
+requires = ["toga-cocoa~=0.6.0"]
+universal_build = false
+info."NSContactsUsageDescription" = "Contact Mender reads your iCloud and Google contacts, and changes them only when you press Apply."
+entitlement."com.apple.security.personal-information.addressbook" = true
+
+[tool.pytest.ini_options]
+pythonpath = [".", "src"]

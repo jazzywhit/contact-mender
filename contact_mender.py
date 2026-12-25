@@ -183,6 +183,9 @@ class Contact:
     department: str = ""
     phones: list = field(default_factory=list)
     emails: list = field(default_factory=list)
+    # Other details, such as addresses and photo: {property: (comparison key, ...)}.
+    # Only loaded for a one-way copy, which fills in what the main account lacks.
+    extras: dict = field(default_factory=dict)
 
     @property
     def full_name(self):
@@ -383,6 +386,18 @@ def merge(a, b, base_a=None, base_b=None, settle_a=False, settle_b=False, winner
 
 SIDES = ("icloud", "google")
 LABEL = {"icloud": "iCloud", "google": "Google"}
+TWO_WAY = "two-way"
+DIRECTIONS = (TWO_WAY, "to-google", "to-icloud")
+EXTRA_NAMES = {
+    "postalAddresses": "address", "urlAddresses": "link", "dates": "date",
+    "contactRelations": "related person", "socialProfiles": "social profile",
+    "instantMessageAddresses": "chat account", "birthday": "birthday",
+    "nonGregorianBirthday": "other birthday", "imageData": "photo",
+    "previousFamilyName": "previous family name", "phoneticGivenName": "phonetic first name",
+    "phoneticMiddleName": "phonetic middle name", "phoneticFamilyName": "phonetic last name",
+    "phoneticOrganizationName": "phonetic company name"}
+MULTI_EXTRAS = ("postalAddresses", "urlAddresses", "dates", "contactRelations",
+                "socialProfiles", "instantMessageAddresses")
 
 
 @dataclass
@@ -392,13 +407,14 @@ class PairPlan:
     new: dict
     entry: dict = None      # existing state entry, if any
     delete: str = None      # side to delete from
+    skip: bool = False      # left out by the user; retried on the next run
 
     @property
     def display(self):
         return (self.new["icloud"] or self.new["google"]).display
 
     def writes(self, side):
-        return self.delete is None and self.old[side] != self.new[side]
+        return self.delete is None and not self.skip and self.old[side] != self.new[side]
 
 
 @dataclass
@@ -412,11 +428,11 @@ class Plan:
 
     @property
     def deletes(self):
-        return [p for p in self.pairs if p.delete]
+        return [p for p in self.pairs if p.delete and not p.skip]
 
     @property
     def has_changes(self):
-        return any(p.delete or p.writes("icloud") or p.writes("google") for p in self.pairs)
+        return bool(self.deletes) or any(p.writes("icloud") or p.writes("google") for p in self.pairs)
 
 
 def _normalized(c, eleven, squashed=None):
@@ -438,8 +454,48 @@ def _normalized(c, eleven, squashed=None):
     return replace(c, phones=phones)
 
 
-def build_plan(icloud, google, state, eleven=False, winner="icloud"):
-    entries = state.get("pairs", [])
+def _unsquash(card, known):
+    """Repair squashed numbers on a card, given the numbers this person is known to have.
+
+    find_squashed needs the readable version, which is gone after the first run. A one-way
+    copy leaves the source alone, so its squashed numbers turn up again every time.
+    Returns (card, the values that were repaired).
+    """
+    phones, repaired, seen = [], set(), {phone_key(i.value) for i in card.phones}
+    for i in card.phones:
+        digits = _FORMATTING.sub("", i.value)
+        first, rest = "+1" + digits[:10], digits[10:]
+        if (digits.isdecimal() and rest and first in known
+                and (len(rest) < 7 or "+1" + rest in known)):
+            repaired.add(i.value)
+            if first not in seen:
+                seen.add(first)
+                phones.append(replace(i, value=first))
+        else:
+            phones.append(i)
+    return replace(card, phones=phones), repaired
+
+
+def _add_missing_extras(target, source):
+    """Extras for target, plus those that only source has. Nothing is replaced."""
+    out = dict(target.extras)
+    for prop, keys in source.extras.items():
+        have = out.get(prop, ())
+        if prop in MULTI_EXTRAS:
+            out[prop] = have + tuple(k for k in keys if k not in have)
+        elif not have:
+            out[prop] = keys
+    return out
+
+
+def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=TWO_WAY):
+    """Work out every change.
+
+    One-way ("to-google" or "to-icloud") only ever writes to the target. It adds and
+    fills in, never deletes, and neither reads nor needs the sync state.
+    """
+    target = None if direction == TWO_WAY else direction.removeprefix("to-")
+    entries = [] if target else state.get("pairs", [])
     raw = {"icloud": {c.id: c for c in icloud}, "google": {c.id: c for c in google}}
     for side in SIDES:
         if entries and not raw[side]:
@@ -454,7 +510,7 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud"):
     no_code = sorted({(c.display, i.value) for s in SIDES for c in norm[s].values()
                       for i in c.phones if lacks_country_code(i.value)})
 
-    plans, warnings, disagreements = [], [], 0
+    plans, warnings, disagreements, repaired = [], [], 0, set()
     for name, number, fixed in sorted({
             (c.display, i.value, foreign_number(i.value)) for s in SIDES for c in raw[s].values()
             for i in c.phones if foreign_number(i.value)
@@ -466,14 +522,22 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud"):
 
     def pair_up(a, b, entry=None):
         nonlocal disagreements
+        known = a.phone_keys | b.phone_keys
+        (a, fixed_a), (b, fixed_b) = _unsquash(a, known), _unsquash(b, known)
+        repaired.update(fixed_a, fixed_b)
         e = entry or {}
         settle = e.get("wrote", {})
         na, nb, conflicts = merge(a, b, e.get("base_icloud"), e.get("base_google"),
                                   "icloud" in settle, "google" in settle, winner)
         disagreements += sum(not c.startswith("name:") for c in conflicts)
         warnings.extend(f"{na.display}: both accounts differ on {c}" for c in conflicts)
-        plans.append(PairPlan({"icloud": raw["icloud"][a.id], "google": raw["google"][b.id]},
-                              {"icloud": na, "google": nb}, entry))
+        old = {"icloud": raw["icloud"][a.id], "google": raw["google"][b.id]}
+        new = {"icloud": na, "google": nb}
+        if target:
+            source = SIDES[1 - SIDES.index(target)]
+            new[source] = old[source]
+            new[target].extras = _add_missing_extras(old[target], old[source])
+        plans.append(PairPlan(old, new, entry))
 
     for e in entries:
         a = free["icloud"].pop(e["icloud"], None)
@@ -497,6 +561,9 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud"):
         for c in free[side].values():
             entry = orphans.get(c.id, (None,))[0]
             old = {side: raw[side][c.id], other: None}
+            if side == target:  # only its phone numbers may need fixing
+                plans.append(PairPlan(old, {side: c, other: None}))
+                continue
             if entry and c.snapshot() == entry[f"base_{side}"]:
                 plans.append(PairPlan(old, {side: c, other: None}, entry, delete=side))
                 continue
@@ -505,7 +572,8 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud"):
                                 f"{LABEL[side]}; keeping the edited card")
             copy = replace(c, id="", phones=[replace(i, uid="") for i in c.phones],
                            emails=[replace(i, uid="") for i in c.emails])
-            plans.append(PairPlan(old, {side: c, other: copy}))
+            plans.append(PairPlan(old, {side: old[side] if target else c, other: copy}))
+    no_code = [(name, number) for name, number in no_code if number not in repaired]
     return Plan(plans, warnings, skipped, disagreements, separate, no_code)
 
 
@@ -523,6 +591,8 @@ def describe(old, new):
         out += [f"{before[u]} -> {v}" for u, v in after.items() if before.get(u) != v]
         out += [f"remove {v}" for u, v in before.items() if u not in after]
         out += [f"add {i.value}" for i in getattr(new, f) if not i.uid]
+    for prop, keys in new.extras.items():
+        out += [f"add {EXTRA_NAMES[prop]}"] * (len(keys) - len(old.extras.get(prop, ())))
     return "; ".join(out)
 
 
@@ -530,6 +600,8 @@ def report(plan, emit, dry_run=False):
     """List every change, then a summary with one line per kind of change."""
     counts = Counter()
     for p in plan.pairs:
+        if p.skip:
+            continue
         if p.delete:
             emit(f"DELETE  [{LABEL[p.delete]}] {p.old[p.delete].display}")
             counts[f"Contacts to delete from {LABEL[p.delete]}"] += 1
@@ -574,7 +646,7 @@ def report(plan, emit, dry_run=False):
 
 # --------------------------------------------------------------- applying
 
-def apply_plan(plan, store, containers, save_state):
+def apply_plan(plan, store, containers, save_state, progress=lambda done, total: None):
     """Write the plan one person at a time. Returns the number of failures.
 
     State is only recorded for writes that succeeded, so a failure is retried on
@@ -590,7 +662,9 @@ def apply_plan(plan, store, containers, save_state):
         for n, p in enumerate(plan.pairs):
             entry = p.entry
             try:
-                if p.delete:
+                if p.skip:
+                    pass
+                elif p.delete:
                     store.delete(p.old[p.delete])
                     entry = None
                 else:
@@ -603,6 +677,7 @@ def apply_plan(plan, store, containers, save_state):
                 pending.remove(p.entry)
             if entry:
                 entries.append(entry)
+            progress(n + 1, len(plan.pairs))
             if n % 25 == 24:
                 flush()
     finally:
@@ -625,13 +700,15 @@ def _write_pair(p, store, containers):
 
     order = sorted(SIDES, key=lambda s: p.old[s] is None)  # create cards last
     for side in order:
+        if p.new[side] is None:
+            continue  # one-way copy: a card that only the target has
         try:
             if p.old[side] is None:
                 source = SIDES[1 - SIDES.index(side)]
                 ids[side] = store.add(p.new[side], ids[source], containers[side])
                 wrote[side] = now
             elif p.writes(side):
-                store.update(p.old[side], p.new[side])
+                store.update(p.old[side], p.new[side], ids[SIDES[1 - SIDES.index(side)]])
                 wrote[side] = now
             bases[side] = p.new[side].snapshot()
         except Exception as exc:
@@ -707,8 +784,52 @@ class AppleStore:
         return self._fetch(
             self.C.CNContact.predicateForContactsInContainerWithIdentifier_(cid), keys)
 
-    def load(self, cid):
-        return [self._to_contact(o) for o in self._in_container(cid, self.sync_keys)]
+    def load(self, cid, extras=False):
+        if not extras:
+            return [self._to_contact(o) for o in self._in_container(cid, self.sync_keys)]
+        # Only ask whether there is a photo; loading them all would use a lot of memory.
+        keys = [k for k in self.extra_keys if k != self.C.CNContactImageDataKey]
+        out = []
+        for o in self._in_container(
+                cid, self.sync_keys + keys + [self.C.CNContactImageDataAvailableKey]):
+            c = self._to_contact(o)
+            c.extras = self._extras(o)
+            out.append(c)
+        return out
+
+    def _extras(self, o):
+        out = {}
+        for prop in EXTRA_NAMES:
+            if prop == "imageData":
+                keys = ("photo",) if o.imageDataAvailable() else ()
+            else:
+                value = getattr(o, prop)()
+                values = [v.value() for v in value or ()] if prop in MULTI_EXTRAS else [value]
+                keys = tuple(dict.fromkeys(k for k in map(self._extra_key, values) if k))
+            if keys:
+                out[prop] = keys
+        return out
+
+    @staticmethod
+    def _extra_key(v):
+        """Text for comparing two details, ignoring case, spacing and punctuation."""
+        if v is None:
+            return ""
+        if hasattr(v, "street"):
+            # Accounts write states and countries differently, so compare street and city.
+            parts = [v.street(), v.city()] if v.street() else [v.city(), v.state(), v.country()]
+        elif hasattr(v, "month"):
+            big = 9999  # NSDateComponents uses a huge number for "not set"
+            parts = [str(n) if 0 < n <= big else "-" for n in (v.year(), v.month(), v.day())]
+            return "/".join(parts)
+        elif hasattr(v, "service"):
+            url = v.urlString() if hasattr(v, "urlString") else ""
+            parts = [v.service(), v.username() or url]
+        elif hasattr(v, "name") and not isinstance(v, str):
+            parts = [v.name()]
+        else:
+            return str(v).strip().rstrip("/").casefold()
+        return " ".join(re.findall(r"\w+", fold(" ".join(str(p or "") for p in parts))))
 
     def _to_contact(self, o):
         c = Contact(id=str(o.identifier()),
@@ -758,9 +879,37 @@ class AppleStore:
         if not ok:
             raise RuntimeError(str(err.localizedDescription()) if err else "save failed")
 
-    def update(self, old, new):
+    def _full_card(self, cid):
+        found = self._fetch(self.C.CNContact.predicateForContactsWithIdentifiers_([cid]),
+                            self.sync_keys + self.extra_keys)
+        card = next((o for o in found if str(o.identifier()) == cid), None)
+        if card is None:
+            raise RuntimeError("the original card disappeared during the run")
+        return card
+
+    def _fill_extras(self, m, old, new, source):
+        """Copy the details that new has and old lacks from the source card."""
+        for prop, keys in new.extras.items():
+            missing = set(keys) - set(old.extras.get(prop, ()))
+            if not missing:
+                continue
+            value = getattr(source, prop)()
+            if prop in MULTI_EXTRAS:
+                added = []
+                for v in value:
+                    k = self._extra_key(v.value())
+                    if k in missing:
+                        missing.discard(k)
+                        added.append(self.C.CNLabeledValue.labeledValueWithLabel_value_(
+                            v.label(), v.value()))
+                value = [*getattr(m, prop)(), *added]
+            self._set(m, prop, value)
+
+    def update(self, old, new, source_id=None):
         m = self.objects[old.id].mutableCopy()
         self._fill(m, new, old)
+        if new.extras != old.extras:
+            self._fill_extras(m, old, new, self._full_card(source_id))
         req = self.C.CNSaveRequest.alloc().init()
         req.updateContact_(m)
         self._save(req)
@@ -771,8 +920,7 @@ class AppleStore:
             value = getattr(source, prop)()
             if value is None or (hasattr(value, "__len__") and not len(value)):
                 continue
-            if prop in ("dates", "postalAddresses", "urlAddresses", "contactRelations",
-                        "socialProfiles", "instantMessageAddresses"):
+            if prop in MULTI_EXTRAS:
                 value = [self.C.CNLabeledValue.labeledValueWithLabel_value_(v.label(), v.value())
                          for v in value]
             self._set(m, prop, value)
@@ -780,12 +928,7 @@ class AppleStore:
         return m
 
     def add(self, new, source_id, container_id):
-        found = self._fetch(self.C.CNContact.predicateForContactsWithIdentifiers_([source_id]),
-                            self.sync_keys + self.extra_keys)
-        source = next((o for o in found if str(o.identifier()) == source_id), None)
-        if source is None:
-            raise RuntimeError("the original card disappeared during the run")
-        m = self.new_card(new, source)
+        m = self.new_card(new, self._full_card(source_id))
         req = self.C.CNSaveRequest.alloc().init()
         req.addContact_toContainerWithIdentifier_(m, container_id)
         self._save(req)
@@ -903,12 +1046,40 @@ def parse_args(argv):
     p.add_argument("--prefer", choices=SIDES,
                    help="account to keep when both have a different company, job title, "
                         "department or nickname; applies to every contact in the run")
+    p.add_argument("--direction", choices=DIRECTIONS, default=TWO_WAY,
+                   help="to-google or to-icloud copies one way into that account and never "
+                        "changes the other one (default two-way)")
     p.add_argument("--fix-11-digit", action="store_true",
                    help="also turn 1XXXXXXXXXX into +1XXXXXXXXXX")
     args = p.parse_args(argv)
     if args.scheduled and not args.apply:
         p.error("--scheduled needs --apply")
+    if args.scheduled and args.direction != TWO_WAY:
+        p.error("--scheduled only works with the two-way sync")
     return args
+
+
+def checked_state(containers):
+    state = read_json(STATE_PATH)
+    if state and state.get("containers") != containers:
+        raise SyncError(f"The accounts are not the ones synced before. If you re-added one, move "
+                        f"{STATE_PATH} aside and run a dry run; a fresh start never deletes contacts.")
+    return state
+
+
+def save_state(state):
+    write_private(STATE_PATH, json.dumps(state))
+
+
+def acquire_lock():
+    """Return a lock to keep open, or None if another run is in progress."""
+    lock = os.open(STATE_PATH.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock)
+        return None
+    return lock
 
 
 def ask_preference(count):
@@ -950,12 +1121,10 @@ def run(args, store):
         store.backup(containers)
         return 0
 
-    state = read_json(STATE_PATH)
-    if state and state.get("containers") != containers:
-        raise SyncError(f"The accounts are not the ones synced before. If you re-added one, move "
-                        f"{STATE_PATH} aside and run a dry run; a fresh start never deletes contacts.")
-    cards = [store.load(containers[s]) for s in SIDES]
-    make_plan = lambda winner: build_plan(*cards, state, args.fix_11_digit, winner)
+    one_way = args.direction != TWO_WAY
+    state = {} if one_way else checked_state(containers)
+    cards = [store.load(containers[s], extras=one_way) for s in SIDES]
+    make_plan = lambda winner: build_plan(*cards, state, args.fix_11_digit, winner, args.direction)
     plan = make_plan(args.prefer or "icloud")
     too_many = len(plan.deletes) > args.max_deletes
     if not args.apply:
@@ -982,7 +1151,7 @@ def run(args, store):
         store.backup(containers)
     report(plan, log.info)
     failures = apply_plan(plan, store, containers,
-                          lambda s: write_private(STATE_PATH, json.dumps(s)))
+                          (lambda s: None) if one_way else save_state)
     if failures:
         log.error("%d contact(s) failed and will be retried next run.", failures)
         return 1
@@ -992,10 +1161,8 @@ def run(args, store):
 def main(argv=None):
     args = parse_args(argv)
     setup_logging()
-    lock = os.open(STATE_PATH.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock = acquire_lock()
+    if lock is None:
         log.info("Another run is in progress; skipping.")
         return 0
     try:
