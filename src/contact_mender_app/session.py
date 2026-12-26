@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 
 import contact_mender as engine
-from contact_mender import LABEL, SIDES, TWO_WAY, SyncError
+from contact_mender import LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
 
 
 class ScanOutdated(SyncError):
@@ -89,16 +89,17 @@ class Session:
                 for side in self.cards for c in side for i in c.phones),
             possible_duplicates=plan.separate)
 
-    def plan(self, direction, prefer, standardize):
+    def plan(self, direction, prefer="google"):
+        """Plan a sync, or STANDARDIZE to rewrite the phone numbers in both accounts."""
         state, cards = {}, self.cards
         if direction == TWO_WAY:
             state = self._read_state(self.containers)
             # Extras are only used for a one-way copy.
             cards = [[replace(c, extras={}) for c in side] for side in cards]
-        return engine.build_plan(*cards, state, True, prefer, direction, standardize)
+        return engine.build_plan(*cards, state, True, prefer, direction)
 
     def apply(self, plan, direction, progress=lambda done, total: None):
-        """Back up, then write. Returns the number of contacts that failed."""
+        """Back up, then write. Returns a list with each Failure."""
         plain = lambda cards: [
             {c.id: replace(c, phones=[replace(i, uid="") for i in c.phones],
                            emails=[replace(i, uid="") for i in c.emails]) for c in side}
@@ -108,6 +109,10 @@ class Session:
                                "Check the new summary and apply again.")
         self.store.backup(self.containers)
         engine.report(plan, engine.log.info)
+        if direction == STANDARDIZE:
+            return engine.apply_standardize(plan, self.store, self.containers,
+                                            self._read_state(self.containers), self._save_state,
+                                            progress)
         save = self._save_state if direction == TWO_WAY else (lambda state: None)
         return engine.apply_plan(plan, self.store, self.containers, save, progress)
 
@@ -140,6 +145,13 @@ def rows(plan):
     out["skipped"] += [{"name": n, "change": f"{number}: not a valid phone number, please check"}
                        for n, number in plan.invalid]
     return out
+
+
+def failure_rows(failures):
+    """Table rows for the changes that did not work."""
+    return [{"name": f.name, "account": LABEL[f.side], "action": f.action,
+             "reason": f"{f.reason} ({f.detail})" if f.detail not in f.reason else f.reason}
+            for f in failures]
 
 
 def totals(plan):

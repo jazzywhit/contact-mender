@@ -2,7 +2,7 @@
 import time
 from dataclasses import replace
 
-from contact_mender import Contact, Item
+from contact_mender import Contact, Item, SaveError
 
 
 def _card(cid, given, family, phones=(), emails=(), **kw):
@@ -14,7 +14,7 @@ def _card(cid, given, family, phones=(), emails=(), **kw):
 class DemoStore:
     delay = 0.02
 
-    def __init__(self):
+    def __init__(self, blocked=False):
         icloud = [
             _card("i1", "Ada", "Moreno", ["(617) 555-0101"], organization="Old Mill Bakery",
                   extras={"postalAddresses": ("1 main st boston",), "imageData": ("photo",)}),
@@ -34,6 +34,11 @@ class DemoStore:
             _card("g6", "Hugo", "Berg", ["912 34 56"]),
             _card("g7", "Iris", "Novak", ["+1 999 555 0107"]),
         ]
+        self.blocked = set()
+        if blocked:  # someone whose card macOS refuses to save, to show a failure
+            icloud.append(_card("i8", "Jonah", "Weiss", ["(617) 555-0108"], ["jonah@example.com"]))
+            google.append(_card("g8", "Jonah", "Weiss", ["617.555.0108"], ["weiss@example.com"]))
+            self.blocked = {"i8", "g8"}
         self.data = {"I": {c.id: c for c in icloud}, "G": {c.id: c for c in google}}
         self.state = {}
         self.backups = 0
@@ -65,6 +70,8 @@ class DemoStore:
         return cid
 
     def update(self, old, new, source_id=None):
+        if old.id in self.blocked:
+            raise SaveError("Cocoa error 134092", "NSCocoaErrorDomain", 134092)
         box = next(b for b in self.data if old.id in self.data[b])
         self._keep(box, old.id, new)
 

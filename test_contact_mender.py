@@ -62,9 +62,13 @@ class World:
         self.s = FakeStore()
         self.state = {}
 
-    def plan(self):
+    def plan(self, task=sc.TWO_WAY):
         return build_plan(list(self.s.data["I"].values()), list(self.s.data["G"].values()),
-                          self.state)
+                          self.state, task == sc.STANDARDIZE, direction=task)
+
+    def standardize(self):
+        return sc.apply_standardize(self.plan(sc.STANDARDIZE), self.s, CONTAINERS, self.state,
+                                    self._save)
 
     def sync(self):
         plan = self.plan()
@@ -79,8 +83,10 @@ class World:
             e["wrote"] = {k: 0 for k in e["wrote"]}
 
     def settled(self):
-        """Run until past the settling period, checking that nothing else changes."""
+        """Sync, standardize, and check that nothing else changes after settling."""
         self.sync()
+        self.standardize()
+        assert not self.plan(sc.STANDARDIZE).has_changes
         self.expire()
         self.sync()
         assert not self.plan().has_changes
@@ -162,7 +168,7 @@ def test_squashed_extension_is_repaired(w, readable, squashed, want):
 def test_foreign_number_is_reported(w):
     w.s.seed("I", "Ann", "Lee", ["447400123456"])
     lines = []
-    sc.report(w.plan(), lines.append, dry_run=True)
+    sc.report(w.plan(sc.STANDARDIZE), lines.append, dry_run=True)
     assert any(l.startswith("REVIEW") and "(GB) -> +447400123456" in l for l in lines)
     assert any("Foreign numbers to give + in iCloud" in l and l.endswith(" 1") for l in lines)
     assert not any(l.startswith("SKIP") for l in lines)
@@ -187,7 +193,7 @@ def test_everything_is_standardized_by_the_phone_library(raw, want):
 def test_reformatting_is_stable_and_invalid_numbers_are_listed(w):
     w.s.seed("I", "Ann", "Lee", ["+34 612 345 678", "+1 999 555 0100"], ["ann@x.com"])
     w.s.seed("G", "Ann", "Lee", ["+34612345678"], ["ann@x.com"])
-    assert w.plan().invalid == [("Ann Lee", "+1 999 555 0100")]
+    assert w.plan(sc.STANDARDIZE).invalid == [("Ann Lee", "+1 999 555 0100")]
     w.settled()
     assert w.phones("I") == ["+1 999 555 0100", "+34612345678"]
 
@@ -197,7 +203,7 @@ def test_squashed_number_is_recognized_from_the_matching_card(w):
     w.s.seed("I", "Ann", "Lee", ["+16175550100", "+16175550199"], ["ann@x.com"])
     w.s.seed("G", "Ann", "Lee", ["6175550100307", "61755501006175550199", "447400123456"],
              ["ann@x.com"])
-    assert not w.plan().no_code
+    assert not w.plan(sc.STANDARDIZE).no_code
     w.settled()
     assert w.phones("I") == w.phones("G") == ["+16175550100", "+16175550199", "+447400123456"]
 
@@ -205,7 +211,7 @@ def test_squashed_number_is_recognized_from_the_matching_card(w):
 def test_unknown_second_number_is_not_dropped(w):
     w.s.seed("I", "Ann", "Lee", ["+16175550100"], ["ann@x.com"])
     w.s.seed("G", "Ann", "Lee", ["61755501006175550199"], ["ann@x.com"])
-    assert w.plan().no_code
+    assert w.plan(sc.STANDARDIZE).no_code
     w.settled()
     assert "61755501006175550199" in w.phones("I")
 
@@ -357,7 +363,7 @@ def test_failed_write_is_retried_not_deleted(w):
     w.s.seed("I", "Bob", "Ray", ["6175550119"])
     w.s.fail_on = {"Ann Lee"}
     _, failures = w.sync()
-    assert failures == 1 and w.names("G") == ["Bob Ray"]
+    assert len(failures) == 1 and w.names("G") == ["Bob Ray"]
     w.s.fail_on = set()
     w.settled()
     assert w.names("I") == w.names("G") == ["Ann Lee", "Bob Ray"]
@@ -376,6 +382,7 @@ def test_planning_does_not_write(w):
     before = json.dumps(w.s.data, default=lambda c: c.__dict__)
     lines = []
     sc.report(w.plan(), lines.append)
+    sc.report(w.plan(sc.STANDARDIZE), lines.append)
     assert json.dumps(w.s.data, default=lambda c: c.__dict__) == before
     assert any(l.startswith("ADD") for l in lines) and any("+16175550118" in l for l in lines)
 
@@ -520,7 +527,7 @@ def test_one_way_only_writes_to_the_target(paths, direction, src, dst):
     assert ann.organization == "Dst Co" and ann.emails[0].value == "ann@x.com"
     assert ann.extras == {"postalAddresses": ("2 side st", "1 main st"),
                           "imageData": ("photo",), "birthday": ("1980/1/2",)}
-    assert out["Cat Poe"].phones[0].value == "+16175550102"
+    assert out["Cat Poe"].phones[0].value == "617-555-0102 x5"  # syncing rewrites nothing
     go(s, "--apply", *argv)
     assert s.backups == 1  # nothing left to do
 
@@ -558,6 +565,9 @@ def test_background_mode_must_be_explicit():
         sc.parse_args(["--scheduled"])
     with pytest.raises(SystemExit):
         sc.parse_args(["--apply", "--dry-run"])
+    for other in (["--direction", "to-google"], ["--apply", "--scheduled"]):
+        with pytest.raises(SystemExit):
+            sc.parse_args(["--standardize", *other])
 
 
 def test_summary_counts(w):
@@ -567,9 +577,14 @@ def test_summary_counts(w):
     lines = []
     sc.report(w.plan(), lines.append, dry_run=True)
     tail = {l[2:40].strip(): int(l[40:]) for l in lines[lines.index("Summary") + 1:]}
+    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (1, 2)
+    assert tail["Phone numbers to give +1 in iCloud"] == tail["Extensions to fix in iCloud"] == 0
+    lines.clear()
+    sc.report(w.plan(sc.STANDARDIZE), lines.append, dry_run=True)
+    tail = {l[2:40].strip(): int(l[40:]) for l in lines[lines.index("Summary") + 1:]}
     assert tail["Phone numbers to give +1 in iCloud"] == 2
     assert tail["Extensions to fix in iCloud"] == 1
-    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (1, 2)
+    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (0, 0)
     assert tail["Contacts to delete from iCloud"] == 0
     assert tail["Numbers left without a country code"] == 1
     assert any(l.startswith("SKIP    Bob Ray: 612 345 678") for l in lines)
@@ -646,7 +661,8 @@ def test_apple_update_fills_in_missing_details(apple):
     new = replace(old, extras=sc._add_missing_extras(old, src))
     assert "add address" in sc.describe(old, new) and "add photo" in sc.describe(old, new)
     saved = []
-    apple._save, apple._full_card = saved.append, lambda cid: source
+    apple._save = saved.append
+    apple._full_card = lambda cid: apple.objects.get(cid, source)
     apple.update(old, new, src.id)
     out = saved[0].updatedContacts()
     out = (out.allObjects() if hasattr(out, "allObjects") else out)[0]
@@ -673,3 +689,101 @@ def test_backup_vcard_restores_with_photo(apple):
     assert err is None and len(cards) == 1
     assert cards[0].givenName() == "Ann" and len(cards[0].phoneNumbers()) == 2
     assert bytes(cards[0].imageData()) == bytes(m.imageData())
+
+
+def test_failures_say_who_where_and_why(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550118"])
+    w.s.fail_on = {"Ann Lee"}
+    _, (f,) = w.sync()
+    assert (f.name, f.action, f.side) == ("Ann Lee", "Add", "google")
+    assert f.detail and f.detail in f.reason  # an unknown error is shown as it is
+
+
+def test_blocked_save_is_explained():
+    exc = sc.SaveError("Cocoa error 134092", "NSCocoaErrorDomain", 134092)
+    assert "has a note" in sc.explain_error(exc)
+    assert "134092" in sc.explain_error(sc.SaveError("Cocoa error 134092", "Other", 134092))
+
+
+def test_apple_error_code_is_kept(apple):
+    class Err:
+        localizedDescription = lambda self: "No."
+        domain = lambda self: "CNErrorDomain"
+        code = lambda self: 206
+
+    class Store:
+        executeSaveRequest_error_ = lambda self, req, err: (False, Err())
+    apple.store = Store()
+    with pytest.raises(sc.SaveError) as e:
+        apple._save(None)
+    assert sc.explain_error(e.value) == "This contact is read-only."
+
+
+# ---- standardizing is a task of its own
+
+def test_sync_does_not_repeat_a_number_written_another_way(w):
+    w.s.seed("I", "Ann", "Lee", ["(617) 555-0100 x307", "447400123456"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100307", "+44 7400 123456"])
+    assert not w.plan().has_changes
+
+
+def test_same_number_written_two_ways_still_matches_a_person(w):
+    w.s.seed("I", "Ann", "Lee", ["(617) 555-0100 x307"])
+    w.s.seed("G", "Ann", "", ["+16175550100"])
+    w.settled()
+    assert w.names("I") == w.names("G") == ["Ann Lee"]
+
+
+def test_standardize_changes_numbers_in_both_accounts_and_nothing_else(paths):
+    s = RunStore()
+    s.seed("I", "Ann", "Lee", ["617-555-0100"], organization="Old Co")
+    s.seed("G", "Ann", "Lee", ["6175550100"], organization="New Co")
+    s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    s.seed("G", "Cat", "Poe", ["617-555-0102"])
+    go(s, "--standardize")
+    assert not s.backups
+    go(s, "--apply", "--standardize")
+    seen = {b: {(c.display, c.organization, c.phones[0].value) for c in s.data[b].values()}
+            for b in "IG"}
+    assert seen == {
+        "I": {("Ann Lee", "Old Co", "+16175550100"), ("Bob Ray", "", "+16175550101")},
+        "G": {("Ann Lee", "New Co", "+16175550100"), ("Cat Poe", "", "+16175550102")}}
+    assert s.backups == 1 and not sc.STATE_PATH.exists()
+
+
+def test_a_blocked_card_does_not_hold_up_the_other_account(w):
+    a = w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100"])
+    real = w.s.update
+
+    def update(old, new, source_id=None):
+        if old.id == a:
+            raise RuntimeError("blocked")
+        real(old, new, source_id)
+    w.s.update = update
+    (f,) = w.standardize()
+    assert f.side == "icloud" and w.phones("G") == ["+16175550100"]
+    assert not w.plan().has_changes  # the difference in writing is not a reason to sync
+
+
+@pytest.mark.parametrize("keep,gone", ["IG", "GI"])
+def test_deletion_still_carries_over_after_standardizing(w, keep, gone):
+    """Rewriting a number must not look like the user editing the card."""
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100 x5"])
+    w.s.seed("G", "Ann", "Lee", ["61755501005"])
+    w.s.seed("I", "Bob", "Ray", ["6175550101"])
+    w.settled()
+    cid = next(i for i, c in w.s.data[gone].items() if c.display == "Ann Lee")
+    del w.s.data[gone][cid]
+    w.settled()
+    assert w.names(keep) == w.names(gone) == ["Bob Ray"]
+
+
+def test_a_number_edited_since_the_sync_is_still_an_edit(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.settled()
+    (cid, _), = w.s.data["I"].items()
+    w.s.edit("I", cid, phones=[Item("2125550199")])
+    w.standardize()
+    w.settled()
+    assert w.phones("I") == w.phones("G") == ["+12125550199"]

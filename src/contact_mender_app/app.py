@@ -8,21 +8,24 @@ from toga.sources import AccessorColumn
 from toga.style.pack import COLUMN, ROW
 
 import contact_mender as engine
-from contact_mender import SyncError, TWO_WAY
+from contact_mender import STANDARDIZE, SyncError, TWO_WAY
 from contact_mender_app.demo import DemoStore
-from contact_mender_app.session import ScanOutdated, Session, rows, totals
+from contact_mender_app.session import ScanOutdated, Session, failure_rows, rows, totals
 
 CHOOSE = "Choose what to do..."
 DIRECTIONS = {
     "Copy iCloud into Google": "to-google",
     "Copy Google into iCloud": "to-icloud",
     "Two-way: make both the same": TWO_WAY,
+    "Standardize Phone Numbers (E164)": STANDARDIZE,
 }
 EXPLAIN = {
     "to-google": "Google becomes your full list. iCloud is only read, never changed.",
     "to-icloud": "iCloud becomes your full list. Google is only read, never changed.",
     TWO_WAY: "Both accounts are changed. After the first sync, a contact you delete in one "
              "account is deleted from the other the next time you do this.",
+    STANDARDIZE: "Rewrites phone numbers in both accounts, like +16175550100. Nothing else is "
+                 "changed, and no contacts are copied.",
 }
 TABS = {"add": "Add", "update": "Update", "delete": "Delete", "review": "Review",
         "skipped": "Check numbers"}
@@ -64,16 +67,13 @@ class ContactMender(toga.App):
                                         on_change=self.direction_changed)
         self.prefer = toga.Selection(items=["Google", "iCloud"], width=110,
                                      on_change=self.options_changed)
-        self.standardize = toga.Switch("Standardize Phone Numbers (E164)", value=True,
-                                       on_change=self.options_changed)
         self.explain = toga.Label("", margin_top=6)
         self.options = toga.Box(direction=COLUMN, margin_top=14, children=[
             toga.Box(direction=ROW, children=[
                 self.direction,
                 toga.Label("If job details differ, keep", margin_left=16, margin_right=6,
                            margin_top=3),
-                self.prefer,
-                toga.Box(flex=1), self.standardize]),
+                self.prefer]),
             self.explain])
 
         self.tables = {}
@@ -92,6 +92,14 @@ class ContactMender(toga.App):
         self.apply_button = toga.Button("Apply changes...", on_press=self.apply)
         self.footer = toga.Box(direction=ROW, margin_top=10, children=[
             self.toggle_button, self.total, self.apply_button])
+
+        self.failed_title = toga.Label("")
+        self.failed_table = toga.Table(flex=1, margin_top=8, columns=[
+            AccessorColumn(*c) for c in (("Name", "name"), ("Account", "account"),
+                                         ("Change", "action"), ("What went wrong", "reason"))])
+        self.failed = toga.Box(direction=COLUMN, flex=1, margin_top=14, children=[
+            self.failed_title, self.failed_table])
+        self.set_widths(self.failed_table, (200, 80, 80))
 
         for key, table in self.tables.items():
             self.set_widths(table, (60, 200, 80) if key in CHANGE_TABS else (240,))
@@ -125,8 +133,8 @@ class ContactMender(toga.App):
 
     def set_busy(self, busy, text=None):
         self.busy = busy
-        for w in (self.scan_button, self.direction, self.prefer, self.standardize,
-                  self.toggle_button, *self.account_pickers.values()):
+        for w in (self.scan_button, self.direction, self.prefer, self.toggle_button,
+                  *self.account_pickers.values()):
             w.enabled = not busy
         self.progress.style.visibility = "visible" if busy else "hidden"
         if busy:
@@ -156,12 +164,13 @@ class ContactMender(toga.App):
 
     def make_session(self):
         if self.demo:
-            store = DemoStore()
+            store = DemoStore(blocked=True)
             return Session(store, store.save_state, store.read_state, config={})
         return Session(engine.AppleStore())
 
     async def scan(self, widget=None, **kwargs):
         self.set_busy(True, "Reading your contacts...")
+        self.failed_table.data = []
         self.clear_plan()
         for w in (self.account_box, self.options, self.tabs, self.footer):
             self.show(w, False)
@@ -185,11 +194,13 @@ class ContactMender(toga.App):
             facts = await in_thread(self.session.scan)
         except Exception as exc:
             await self.fail(exc)
-            return
+            return False
+        self.numbers_to_fix = facts.numbers_to_fix
         for label, line in zip(self.facts, facts.lines()):
             label.text = line
         self.show(self.options, True)
         self.set_busy(False, "Scan finished. Nothing has been changed.")
+        return True
 
     async def use_accounts(self, widget, **kwargs):
         try:
@@ -225,13 +236,16 @@ class ContactMender(toga.App):
     async def make_plan(self):
         chosen = DIRECTIONS.get(self.direction.value)
         self.explain.text = EXPLAIN.get(chosen, "")
+        self.prefer.enabled = chosen != STANDARDIZE and not self.busy  # it has no effect there
         if chosen is None or self.busy:
             self.plan = None
             self.show(self.tabs, False)
             self.show(self.footer, False)
+            self.show(self.failed, len(self.failed_table.data) > 0)
             return
+        self.show(self.failed, False)  # choose nothing again to bring it back
         try:
-            self.plan = self.session.plan(chosen, self.prefer.value.lower(), self.standardize.value)
+            self.plan = self.session.plan(chosen, self.prefer.value.lower())
         except Exception as exc:
             self.plan = None
             await self.fail(exc)
@@ -302,9 +316,20 @@ class ContactMender(toga.App):
         finally:
             if lock is not None:
                 os.close(lock)
-        await self.scan()
-        self.status.text = "Done. This is a fresh scan." if not failures else (
-            f"Done, but {failures:,} contacts failed. Apply again to retry them.")
+        scanned = await self.scan()
+        self.show_failures(failures)
+        text = "Done, but some changes failed." if failures else "Done."
+        text += " This is a fresh scan." if scanned else " The scan afterwards did not work."
+        if scanned and chosen != STANDARDIZE and self.numbers_to_fix:
+            text += " You can standardize the phone numbers next."
+        self.status.text = text
+
+    def show_failures(self, failures):
+        """List what went wrong, until the next scan."""
+        count = "1 contact" if len(failures) == 1 else f"{len(failures):,} contacts"
+        self.failed_title.text = f"{count} could not be changed. The rest were done."
+        self.failed_table.data = failure_rows(failures)
+        self.show(self.failed, bool(failures))
 
 
 def main():

@@ -16,8 +16,13 @@ Everything is started by you; the app never runs in the background.
    - **Copy iCloud into Google**, or **Copy Google into iCloud**: adds missing people and fills in
      missing details, including addresses, birthdays and photos. The other account is only read.
    - **Two-way**: makes both the same. After the first sync, deletions carry over too.
+   - **Standardize Phone Numbers (E164)**: rewrites the phone numbers in both accounts and changes
+     nothing else. It is separate from syncing, which copies numbers as they are written.
 3. **Look through** the changes and leave out any contact you don't want changed.
-4. **Apply** asks you to confirm, backs up both accounts, then writes.
+4. **Apply** asks you to confirm, backs up both accounts, then writes. Anything that fails is
+   listed afterwards with the reason.
+
+To do everything, sync first, then standardize.
 
 Try it with made-up contacts, or build the real app (needs [Briefcase](https://briefcase.readthedocs.io)):
 
@@ -31,8 +36,8 @@ briefcase build macOS && open "build/contact-mender-app/macos/app/Contact Mender
 
 ## The command line version
 
-Adds `+1` to US phone numbers that lack a country code, and keeps the iCloud and
-Google accounts in macOS Contacts matched. It can run hourly on your Mac and needs no
+Keeps the iCloud and Google accounts in macOS Contacts matched, and standardizes phone
+numbers as a separate task (`--standardize`). The sync can run hourly on your Mac and needs no
 Google or Apple API setup.
 
 **Running the script by hand only previews.** It lists the changes it would make and ends
@@ -116,7 +121,8 @@ launchctl bootout gui/$(id -u)/io.github.jazzywhit.contact-mender
 | `--set-accounts ICLOUD_ID GOOGLE_ID` | Chooses the accounts by hand |
 | `--prefer icloud` or `--prefer google` | Chooses whose values to keep when the accounts disagree |
 | `--direction to-google` or `to-icloud` | Copies one way and never changes the other account |
-| `--fix-11-digit` | Also turns `1 617 555 0118` into `+16175550118` |
+| `--standardize` | Instead of syncing, rewrites the phone numbers in both accounts. Add `--apply` to do it |
+| `--fix-11-digit` | With `--standardize`, also turns `1 617 555 0118` into `+16175550118` |
 | `--max-deletes N` | With `--apply`, allows up to N deletions in one run (default 10) |
 
 To use an option on every hourly run, add each word as its own `<string>` to `ProgramArguments` in the installed plist,
@@ -124,11 +130,14 @@ then stop and start the job.
 
 ## How it decides
 
+- **Syncing leaves phone numbers as they are written.** The same number written two ways still
+  counts as the same number. The next three points apply only when you standardize. The hourly
+  job never does.
 - **Phone numbers:** written in the international E.164 format, using Google's phone library.
   `(617) 555-0100` becomes `+16175550100` and `+34 612 345 678` becomes `+34612345678`.
   Left alone: Spanish 9-digit numbers without `+34`, short codes, comma dial codes (`,,123#`)
   and numbers spelled with letters. Numbers the library says are not valid are listed for you
-  to check. In the app, one switch turns all of this off.
+  to check.
 - **Foreign numbers without a `+`:** `447400123456` becomes `+447400123456` if Google's phone
   library says it is valid. Each one gets a `REVIEW` line. If it could also be a US number
   with an extension, only foreign mobiles are changed.
@@ -161,7 +170,7 @@ They are readable only by your Mac user.
 ## Limits
 
 - **Notes are not synced, copied or backed up.** Apple only lets specially approved apps
-  read them. If a card is deleted by the sync, its note goes too.
+  read them. macOS may also refuse any change to a contact that has a note. If a card is deleted by the sync, its note goes too.
 - Photos, addresses, birthdays, links and labels are copied when a card is created in the
   other account. Later changes to them are not synced.
 - With both accounts on your iPhone, each person has two cards. iOS usually links them. To

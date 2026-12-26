@@ -347,27 +347,35 @@ def _merge_scalar(a, b, base_a, base_b, settle_a, settle_b, prefer):
     return a, b, False  # a known, accepted difference
 
 
-def _merge_items(a, b, base_a, base_b, settle_a, settle_b, key):
-    """Three-way merge of phones or emails, compared by key. Labels are not compared."""
+def _merge_items(a, b, base_a, base_b, settle_a, settle_b, key, same=lambda v: set()):
+    """Three-way merge of phones or emails, compared by key. Labels are not compared.
+
+    same(value) gives the keys the value would have once standardized. An item is not
+    added to a card that already has it written another way.
+    """
     keys_a, keys_b = {key(i.value) for i in a}, {key(i.value) for i in b}
     drop_a = {k for k in keys_a - keys_b if k in base_a and k in base_b and not settle_b}
     drop_b = {k for k in keys_b - keys_a if k in base_b and k in base_a and not settle_a}
 
-    def additions(src, have, base_src):
+    def additions(src, have, base_src, target):
         out, seen = [], set()
+        there = set().union(*(same(i.value) for i in target))
         for i in src:
             k = key(i.value)
+            if same(i.value) and same(i.value) <= there:
+                continue
             if k not in have and k not in base_src and k not in seen:
                 seen.add(k)
                 out.append(replace(i, uid=""))
         return out
 
-    new_a = [i for i in a if key(i.value) not in drop_a] + additions(b, keys_a, base_b)
-    new_b = [i for i in b if key(i.value) not in drop_b] + additions(a, keys_b, base_a)
+    new_a = [i for i in a if key(i.value) not in drop_a] + additions(b, keys_a, base_b, a)
+    new_b = [i for i in b if key(i.value) not in drop_b] + additions(a, keys_b, base_a, b)
     return new_a, new_b
 
 
-def merge(a, b, base_a=None, base_b=None, settle_a=False, settle_b=False, winner="icloud"):
+def merge(a, b, base_a=None, base_b=None, settle_a=False, settle_b=False, winner="icloud",
+          same_phone=lambda v: set()):
     """Merge a pair (a = iCloud, b = Google). Returns (new_a, new_b, conflicts).
 
     Each side has its own base: how it looked after the last sync. 'settle' means
@@ -404,9 +412,10 @@ def merge(a, b, base_a=None, base_b=None, settle_a=False, settle_b=False, winner
             show = lambda v: " ".join(p for p in v if p) if f == "name" else v
             conflicts.append(f'{f}: iCloud "{show(va)}" / Google "{show(vb)}" -> "{show(ra)}"')
 
-    for f, key in (("phones", phone_key), ("emails", email_key)):
+    for f, key, same in (("phones", phone_key, same_phone),
+                         ("emails", email_key, lambda v: set())):
         ra, rb = _merge_items(getattr(a, f), getattr(b, f), base_a[f], base_b[f],
-                              settle_a, settle_b, key)
+                              settle_a, settle_b, key, same)
         setattr(new_a, f, ra)
         setattr(new_b, f, rb)
     return new_a, new_b, conflicts
@@ -418,6 +427,7 @@ SIDES = ("icloud", "google")
 LABEL = {"icloud": "iCloud", "google": "Google"}
 TWO_WAY = "two-way"
 DIRECTIONS = (TWO_WAY, "to-google", "to-icloud")
+STANDARDIZE = "standardize"  # not a sync: only rewrites phone numbers, in both accounts
 EXTRA_NAMES = {
     "postalAddresses": "address", "urlAddresses": "link", "dates": "date",
     "contactRelations": "related person", "socialProfiles": "social profile",
@@ -520,23 +530,27 @@ def _add_missing_extras(target, source):
     return out
 
 
-def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=TWO_WAY,
-               standardize=True):
-    """Work out every change. With standardize off, no phone number is rewritten.
+def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=TWO_WAY):
+    """Work out every change.
+
+    A sync copies phone numbers as they are written. STANDARDIZE is a separate task: it
+    rewrites the numbers in both accounts and changes nothing else.
 
     One-way ("to-google" or "to-icloud") only ever writes to the target. It adds and
     fills in, never deletes, and neither reads nor needs the sync state.
     """
-    target = None if direction == TWO_WAY else direction.removeprefix("to-")
-    entries = [] if target else state.get("pairs", [])
+    standardize = direction == STANDARDIZE
+    target = direction.removeprefix("to-") if direction.startswith("to-") else None
+    entries = [] if target or standardize else state.get("pairs", [])
     raw = {"icloud": {c.id: c for c in icloud}, "google": {c.id: c for c in google}}
     for side in SIDES:
         if entries and not raw[side]:
             raise SyncError(f"{LABEL[side]} returned no contacts, but earlier runs saw some. "
                             "The account may be signed out or still loading. Nothing was changed.")
     squashed = find_squashed([*icloud, *google])
-    norm = {s: {i: _normalized(c, eleven, squashed) if standardize else c
-                for i, c in raw[s].items()} for s in SIDES}
+    fixed = {s: {i: _normalized(c, eleven, squashed) for i, c in raw[s].items()} for s in SIDES}
+    norm = fixed if standardize else raw
+    same_phone = lambda v: {phone_key(n) for n in clean_phone(v, True, squashed)}
     skipped = 0 if eleven or not standardize else sum(
         normalize_phone(i.value, True) != normalize_phone(i.value)
         for s in SIDES for c in raw[s].values() for i in c.phones)
@@ -548,12 +562,12 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
                       for i in c.phones if standardize and is_invalid(i.value)})
 
     plans, warnings, disagreements, repaired = [], [], 0, set()
-    for name, number, fixed in sorted({
+    for name, number, full in sorted({
             (c.display, i.value, foreign_number(i.value)) for s in SIDES for c in raw[s].values()
             for i in c.phones if standardize and foreign_number(i.value)
             and clean_phone(i.value, eleven, squashed) == [foreign_number(i.value)]}):
-        region = phonenumbers.region_code_for_number(phonenumbers.parse(fixed))
-        warnings.append(f"{name}: {number} read as a foreign number ({region}) -> {fixed}")
+        region = phonenumbers.region_code_for_number(phonenumbers.parse(full))
+        warnings.append(f"{name}: {number} read as a foreign number ({region}) -> {full}")
     free = {s: dict(norm[s]) for s in SIDES}
     orphans = {}  # surviving contact id -> (state entry, side that survived)
 
@@ -563,10 +577,16 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
         if standardize:
             (a, fixed_a), (b, fixed_b) = _unsquash(a, known), _unsquash(b, known)
             repaired.update(fixed_a, fixed_b)
+            # Planned one by one, so a card that can't be saved doesn't hold up the other.
+            plans.append(PairPlan({"icloud": raw["icloud"][a.id], "google": None},
+                                  {"icloud": a, "google": None}))
+            plans.append(PairPlan({"icloud": None, "google": raw["google"][b.id]},
+                                  {"icloud": None, "google": b}))
+            return
         e = entry or {}
         settle = e.get("wrote", {})
         na, nb, conflicts = merge(a, b, e.get("base_icloud"), e.get("base_google"),
-                                  "icloud" in settle, "google" in settle, winner)
+                                  "icloud" in settle, "google" in settle, winner, same_phone)
         disagreements += sum(not c.startswith("name:") for c in conflicts)
         warnings.extend(f"{na.display}: both accounts differ on {c}" for c in conflicts)
         old = {"icloud": raw["icloud"][a.id], "google": raw["google"][b.id]}
@@ -588,8 +608,10 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
             orphans[c.id] = (e, side)
             free[side][c.id] = c  # may only have been given a new id by the server
 
-    matched, separate = match(list(free["icloud"].values()), list(free["google"].values()))
+    # Match on standardized numbers, so the same number written two ways still counts.
+    matched, separate = match(*([fixed[s][i] for i in free[s]] for s in SIDES))
     for a, b in matched:
+        a, b = free["icloud"][a.id], free["google"][b.id]
         entry = (orphans.get(a.id) or orphans.get(b.id) or (None,))[0]
         pair_up(a, b, entry)
         del free["icloud"][a.id], free["google"][b.id]
@@ -599,7 +621,7 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
         for c in free[side].values():
             entry = orphans.get(c.id, (None,))[0]
             old = {side: raw[side][c.id], other: None}
-            if side == target:  # only its phone numbers may need fixing
+            if standardize or side == target:
                 plans.append(PairPlan(old, {side: c, other: None}))
                 continue
             if entry and c.snapshot() == entry[f"base_{side}"]:
@@ -691,13 +713,50 @@ def report(plan, emit, dry_run=False):
 
 # --------------------------------------------------------------- applying
 
+class SaveError(Exception):
+    """Contacts refused a change. Keeps Apple's error code so it can be explained."""
+
+    def __init__(self, message, domain="", code=0):
+        super().__init__(message)
+        self.domain, self.code = domain, code
+
+
+@dataclass
+class Failure:
+    """One change that did not work."""
+    name: str
+    side: str    # the account being changed
+    action: str  # "Add", "Update" or "Delete"
+    reason: str  # in plain words
+    detail: str  # the original error
+    card_id: str = ""
+
+
+def explain_error(exc):
+    """Say in plain words why a change failed."""
+    known = {
+        # Core Data's private "not permitted" error. Contacts gives it when saving touches
+        # a card with a note, because notes need an entitlement that Apple must grant.
+        ("NSCocoaErrorDomain", 134092):
+            "Blocked by macOS, usually because the contact has a note. "
+            "Change it in the Contacts app.",
+        ("CNErrorDomain", 100): "Contacts permission was refused.",
+        ("CNErrorDomain", 102): "Apple does not let this app change one of the details.",
+        ("CNErrorDomain", 200): "The contact no longer exists. Scan again.",
+        ("CNErrorDomain", 206): "This contact is read-only.",
+        ("CNErrorDomain", 207): "This account is read-only.",
+    }
+    reason = known.get((getattr(exc, "domain", ""), getattr(exc, "code", 0)))
+    return reason or f"Unexpected error: {exc}"
+
+
 def apply_plan(plan, store, containers, save_state, progress=lambda done, total: None):
-    """Write the plan one person at a time. Returns the number of failures.
+    """Write the plan one person at a time. Returns a list with each Failure.
 
     State is only recorded for writes that succeeded, so a failure is retried on
     the next run instead of being mistaken for an edit or a deletion.
     """
-    entries, failures = [], 0
+    entries, failures = [], []
     pending = [p.entry for p in plan.pairs if p.entry]
 
     def flush():
@@ -715,8 +774,13 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                 else:
                     entry = _write_pair(p, store, containers)
             except Exception as exc:  # keep going; one bad card must not block the rest
-                failures += 1
-                log.error("Failed on %s: %s", p.display, exc)
+                side = p.delete or getattr(exc, "side", SIDES[0])
+                action = "Delete" if p.delete else "Update" if p.old[side] else "Add"
+                f = Failure(p.display, side, action, explain_error(exc), str(exc),
+                            p.old[side].id if p.old[side] else "")
+                failures.append(f)
+                log.error("FAILED  [%s] %s %s: %s (%s)", LABEL[side], action.lower(), f.name,
+                          f.reason, f.detail)
                 entry = getattr(exc, "partial_entry", p.entry)
             if p.entry:
                 pending.remove(p.entry)
@@ -727,6 +791,34 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                 flush()
     finally:
         flush()
+    return failures
+
+
+def note_new_numbers(state, plan, failures):
+    """The sync state, updated after STANDARDIZE.
+
+    Otherwise the next two-way sync could take our rewriting for the user's own edit, and
+    bring back a contact that was deleted in the other account.
+    """
+    failed = {f.card_id for f in failures}
+    done = {p.old[s].id: (p.old[s].snapshot(), p.new[s].snapshot()) for p in plan.pairs
+            for s in SIDES if p.old[s] and p.writes(s) and p.old[s].id not in failed}
+    pairs = []
+    for e in state.get("pairs", []):
+        e = dict(e)
+        for s in SIDES:
+            before, after = done.get(e[s], (None, None))
+            if before and before["phones"] == e[f"base_{s}"]["phones"]:
+                e[f"base_{s}"] = e[f"base_{s}"] | {"phones": after["phones"]}
+        pairs.append(e)
+    return state | {"pairs": pairs}
+
+
+def apply_standardize(plan, store, containers, state, save_state, progress=lambda done, total: None):
+    """Apply a STANDARDIZE plan. Returns a list with each Failure."""
+    failures = apply_plan(plan, store, containers, lambda s: None, progress)
+    if state:
+        save_state(note_new_numbers(state, plan, failures))
     return failures
 
 
@@ -759,6 +851,7 @@ def _write_pair(p, store, containers):
         except Exception as exc:
             # Keep the old bases for both sides so the whole merge is redone.
             exc.partial_entry = p.entry
+            exc.side = side
             raise
     return entry()
 
@@ -922,7 +1015,9 @@ class AppleStore:
     def _save(self, req):
         ok, err = self.store.executeSaveRequest_error_(req, None)
         if not ok:
-            raise RuntimeError(str(err.localizedDescription()) if err else "save failed")
+            if err is None:
+                raise SaveError("save failed")
+            raise SaveError(str(err.localizedDescription()), str(err.domain()), int(err.code()))
 
     def _full_card(self, cid):
         found = self._fetch(self.C.CNContact.predicateForContactsWithIdentifiers_([cid]),
@@ -951,9 +1046,11 @@ class AppleStore:
             self._set(m, prop, value)
 
     def update(self, old, new, source_id=None):
-        m = self.objects[old.id].mutableCopy()
+        # The scan leaves photos out, and a photo can't be set on a card read without one.
+        extras = new.extras != old.extras
+        m = (self._full_card(old.id) if extras else self.objects[old.id]).mutableCopy()
         self._fill(m, new, old)
-        if new.extras != old.extras:
+        if extras:
             self._fill_extras(m, old, new, self._full_card(source_id))
         req = self.C.CNSaveRequest.alloc().init()
         req.updateContact_(m)
@@ -1094,13 +1191,19 @@ def parse_args(argv):
     p.add_argument("--direction", choices=DIRECTIONS, default=TWO_WAY,
                    help="to-google or to-icloud copies one way into that account and never "
                         "changes the other one (default two-way)")
+    p.add_argument("--standardize", action="store_true",
+                   help="instead of syncing, write the phone numbers in both accounts as E.164")
     p.add_argument("--fix-11-digit", action="store_true",
-                   help="also turn 1XXXXXXXXXX into +1XXXXXXXXXX")
+                   help="with --standardize, also turn 1XXXXXXXXXX into +1XXXXXXXXXX")
     args = p.parse_args(argv)
     if args.scheduled and not args.apply:
         p.error("--scheduled needs --apply")
     if args.scheduled and args.direction != TWO_WAY:
         p.error("--scheduled only works with the two-way sync")
+    if args.standardize and (args.scheduled or args.direction != TWO_WAY):
+        p.error("--standardize is a task of its own: use it without --scheduled or --direction")
+    if args.fix_11_digit and not args.standardize:
+        p.error("--fix-11-digit needs --standardize")
     return args
 
 
@@ -1169,7 +1272,8 @@ def run(args, store):
     one_way = args.direction != TWO_WAY
     state = {} if one_way else checked_state(containers)
     cards = [store.load(containers[s], extras=one_way) for s in SIDES]
-    make_plan = lambda winner: build_plan(*cards, state, args.fix_11_digit, winner, args.direction)
+    make_plan = lambda winner: build_plan(*cards, state, args.fix_11_digit, winner,
+                                          STANDARDIZE if args.standardize else args.direction)
     plan = make_plan(args.prefer or "icloud")
     too_many = len(plan.deletes) > args.max_deletes
     if not args.apply:
@@ -1195,10 +1299,13 @@ def run(args, store):
     if plan.has_changes:
         store.backup(containers)
     report(plan, log.info)
-    failures = apply_plan(plan, store, containers,
-                          (lambda s: None) if one_way else save_state)
+    if args.standardize:
+        failures = apply_standardize(plan, store, containers, state, save_state)
+    else:
+        failures = apply_plan(plan, store, containers,
+                              (lambda s: None) if one_way else save_state)
     if failures:
-        log.error("%d contact(s) failed and will be retried next run.", failures)
+        log.error("%d contact(s) failed and will be retried next run.", len(failures))
         return 1
     return 0
 
