@@ -148,6 +148,9 @@ then stop and start the job.
 - **Matching:** a shared phone or email, with compatible names; or an exact name that is
   unique in both accounts and at least two words long. People with different names who share a number stay separate.
   Fixing duplicates is not supported; the summary only counts the likely ones.
+- **Contacts without a phone or email are ignored.** They are never copied, changed or deleted.
+  The app lists them with what they contain. The one exception is an exact match, by full name,
+  with a contact that does have a phone or email: then the empty one is filled in.
 - **Edits:** names, phones, emails, nickname, company, department and job title sync both
   ways. If both sides have a different company, department, job title or nickname, the
   account you choose with `--prefer` wins for every contact in that run. Without it,

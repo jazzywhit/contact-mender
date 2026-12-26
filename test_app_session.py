@@ -19,7 +19,7 @@ def s():
 
 def test_scan_reports_facts_and_writes_nothing(s):
     f = s.facts
-    assert (f.icloud, f.google, f.both, f.only_icloud, f.only_google) == (6, 7, 2, 4, 5)
+    assert (f.icloud, f.google, f.both, f.only_icloud, f.only_google) == (7, 8, 2, 4, 5)
     assert f.possible_duplicates == 1  # Matt / Matthew
     assert s.store.backups == 0
 
@@ -40,7 +40,7 @@ def test_one_way(s, direction, target, other):
 def test_two_way(s):
     assert s.apply(s.plan("two-way", "google"), "two-way") == []
     f = s.scan()
-    assert f.both == f.icloud == f.google == 11
+    assert f.both == 11 and f.icloud == f.google == 12
     assert not totals(s.plan("two-way", "google"))
     assert s.store.state["pairs"]
 
@@ -89,7 +89,7 @@ def test_unknown_accounts_can_be_chosen():
     with pytest.raises(SyncError):
         s.set_accounts(a, a)
     s.set_accounts(a, b)
-    assert s.scan().icloud == 6
+    assert s.scan().icloud == 7
 
 
 @pytest.mark.parametrize("direction,accounts", [("to-google", ["Google"]),
@@ -127,3 +127,11 @@ def test_sync_then_standardize_then_nothing_left(s, first):
         assert not totals(s.plan(first))
     ben = next(c for c in s.store.data["G"].values() if c.display == "Ben Okafor")
     assert [p.value for p in ben.phones] == ["+16175550102"]
+
+
+@pytest.mark.parametrize("direction", ["to-google", "two-way"])
+def test_ignored_contacts_are_listed_with_their_contents(s, direction):
+    assert s.facts.ignored == 2
+    listed = {r["name"]: r["change"] for r in rows(s.plan(direction))["ignored"]}
+    assert listed["Lena Fox"] == "organization: Fox Design; photo"
+    assert listed["Kurt Vale"].startswith("Only a name")

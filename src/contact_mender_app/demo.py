@@ -34,6 +34,9 @@ class DemoStore:
             _card("g6", "Hugo", "Berg", ["912 34 56"]),
             _card("g7", "Iris", "Novak", ["+1 999 555 0107"]),
         ]
+        icloud.append(_card("i7", "Kurt", "Vale"))  # ignored: no phone or email
+        google.append(_card("g9", "Lena", "Fox", organization="Fox Design",
+                            extras={"imageData": ("photo",)}))
         self.blocked = set()
         if blocked:  # someone whose card macOS refuses to save, to show a failure
             icloud.append(_card("i8", "Jonah", "Weiss", ["(617) 555-0108"], ["jonah@example.com"]))

@@ -228,6 +228,11 @@ class Contact:
                 or (first[0].value if first else "(no name)"))
 
     @property
+    def reachable(self):
+        """Without a phone or email, a contact is not worth syncing."""
+        return bool(self.phones or self.emails)
+
+    @property
     def phone_keys(self):
         return {phone_key(i.value) for i in self.phones}
 
@@ -319,7 +324,8 @@ def match(left, right):
             r = by_name[n][0]
             if len(name_words(n)) > 1:
                 take(l, r)
-            elif l.id not in used_l and r.id not in used_r:
+            elif (l.id not in used_l and r.id not in used_r
+                  and l.reachable and r.reachable):
                 separate += 1
 
     separate += sum(l.id not in used_l and r.id not in used_r for l, r in clashes)
@@ -466,6 +472,7 @@ class Plan:
     separate: int = 0  # likely duplicates; reported as a count, never merged
     no_code: list = field(default_factory=list)  # (name, number) left without a country code
     invalid: list = field(default_factory=list)  # (name, number) the phone library rejects
+    ignored: list = field(default_factory=list)  # (side, card) without a phone or email
 
     @property
     def deletes(self):
@@ -568,11 +575,15 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
             and clean_phone(i.value, eleven, squashed) == [foreign_number(i.value)]}):
         region = phonenumbers.region_code_for_number(phonenumbers.parse(full))
         warnings.append(f"{name}: {number} read as a foreign number ({region}) -> {full}")
+    ignored = []
     free = {s: dict(norm[s]) for s in SIDES}
     orphans = {}  # surviving contact id -> (state entry, side that survived)
 
     def pair_up(a, b, entry=None):
         nonlocal disagreements
+        if not a.reachable and not b.reachable:
+            ignored.extend((("icloud", a), ("google", b)))
+            return
         known = a.phone_keys | b.phone_keys
         if standardize:
             (a, fixed_a), (b, fixed_b) = _unsquash(a, known), _unsquash(b, known)
@@ -619,6 +630,9 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
     for side in SIDES:
         other = SIDES[1 - SIDES.index(side)]
         for c in free[side].values():
+            if not c.reachable:
+                ignored.append((side, c))
+                continue
             entry = orphans.get(c.id, (None,))[0]
             old = {side: raw[side][c.id], other: None}
             if standardize or side == target:
@@ -634,7 +648,15 @@ def build_plan(icloud, google, state, eleven=False, winner="icloud", direction=T
                            emails=[replace(i, uid="") for i in c.emails])
             plans.append(PairPlan(old, {side: old[side] if target else c, other: copy}))
     no_code = [(name, number) for name, number in no_code if number not in repaired]
-    return Plan(plans, warnings, skipped, disagreements, separate, no_code, invalid)
+    return Plan(plans, warnings, skipped, disagreements, separate, no_code, invalid, ignored)
+
+
+def contents(card):
+    """What a contact holds besides its name, as far as the app can see."""
+    out = [f"{f.replace('_', ' ')}: {getattr(card, f)}" for f in SCALARS if getattr(card, f)]
+    out += [name if prop == "imageData" else f"{name}: {key}"
+            for prop, name in EXTRA_NAMES.items() for key in card.extras.get(prop, ())]
+    return "; ".join(out) or "Only a name. It may have a note, which this app can't see."
 
 
 def describe(old, new):
@@ -691,6 +713,8 @@ def report(plan, emit, dry_run=False):
     for w in plan.warnings:
         emit(f"REVIEW  {w}")
     if dry_run:
+        for side, card in plan.ignored:
+            emit(f"IGNORE  [{LABEL[side]}] {card.display}: no phone or email. {contents(card)}")
         for name, number in plan.no_code:
             emit(f"SKIP    {name}: {number} has no country code but was not recognized")
         for name, number in plan.invalid:
@@ -703,6 +727,7 @@ def report(plan, emit, dry_run=False):
         for side in SIDES:
             emit(f"  {title + ' ' + LABEL[side]:<38}{counts[f'{title} {LABEL[side]}']:>6}")
     emit(f"  {'Items to review':<38}{len(plan.warnings):>6}")
+    emit(f"  {'Contacts ignored, no phone or email':<38}{len(plan.ignored):>6}")
     emit(f"  {'Possible duplicates left separate':<38}{plan.separate:>6}")
     emit(f"  {'Numbers left without a country code':<38}{len(plan.no_code):>6}")
     emit(f"  {'Numbers that are not valid':<38}{len(plan.invalid):>6}")

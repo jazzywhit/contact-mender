@@ -28,7 +28,7 @@ EXPLAIN = {
                  "changed, and no contacts are copied.",
 }
 TABS = {"add": "Add", "update": "Update", "delete": "Delete", "review": "Review",
-        "skipped": "Check numbers"}
+        "skipped": "Check numbers", "ignored": "Ignored"}
 CHANGE_TABS = ("add", "update", "delete")
 
 
@@ -52,7 +52,7 @@ class ContactMender(toga.App):
         self.status = toga.Label("Scanning only reads your contacts.", flex=1,
                                  margin_left=12, margin_top=3)
         self.progress = toga.ProgressBar(max=None, width=160, visibility="hidden")
-        self.facts = [toga.Label("", margin_top=3) for _ in range(3)]
+        self.facts = [toga.Label("", margin_top=3) for _ in range(4)]
 
         self.account_pickers = {s: toga.Selection(items=[], flex=1) for s in engine.SIDES}
         self.account_box = toga.Box(direction=COLUMN, margin_top=10, children=[
@@ -82,6 +82,9 @@ class ContactMender(toga.App):
             if key in CHANGE_TABS:
                 columns = [("Include", "include"), ("Name", "name"), ("Account", "account"),
                            ("Details", "change")]
+            elif key == "ignored":
+                columns = [("Name", "name"), ("Account", "account"),
+                           ("What it contains", "change")]
             self.tables[key] = toga.Table(
                 columns=[AccessorColumn(*c) for c in columns], multiple_select=True, flex=1)
         self.tabs = toga.OptionContainer(
@@ -102,7 +105,8 @@ class ContactMender(toga.App):
         self.set_widths(self.failed_table, (200, 80, 80))
 
         for key, table in self.tables.items():
-            self.set_widths(table, (60, 200, 80) if key in CHANGE_TABS else (240,))
+            self.set_widths(table, (60, 200, 80) if key in CHANGE_TABS else
+                            (240, 80) if key == "ignored" else (240,))
 
         self.root = toga.Box(direction=COLUMN, margin=16, flex=1, children=[
             toga.Box(direction=ROW, children=[self.scan_button, self.status, self.progress]),

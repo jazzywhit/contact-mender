@@ -787,3 +787,44 @@ def test_a_number_edited_since_the_sync_is_still_an_edit(w):
     w.standardize()
     w.settled()
     assert w.phones("I") == w.phones("G") == ["+12125550199"]
+
+
+# ---- contacts without a phone or email
+
+@pytest.mark.parametrize("direction", sc.DIRECTIONS)
+def test_contacts_without_phone_or_email_are_ignored(w, direction):
+    w.s.seed("I", "Ann", "Lee", [], organization="Acme")
+    w.s.seed("G", "Bob", "Ray")
+    w.s.seed("I", "Cat", "Poe", [], nickname="C")  # in both, and different
+    w.s.seed("G", "Cat", "Poe", [], nickname="Kit")
+    w.s.seed("I", "Dan", "")
+    w.s.seed("G", "Dan", "")
+    plan = w.plan(direction)
+    assert not plan.has_changes and not plan.warnings and not plan.separate
+    assert len(plan.ignored) == 6
+
+
+def test_empty_card_is_filled_in_rather_than_duplicated(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.s.seed("G", "Ann", "Lee")
+    w.settled()
+    assert w.names("G") == ["Ann Lee"] and w.phones("G") == ["+16175550100"]
+
+
+def test_emptied_card_never_deletes_its_partner(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.settled()
+    (i, _), = w.s.data["I"].items()
+    w.s.edit("I", i, phones=[])
+    w.settled()  # removing the number carries over; the cards stay
+    assert w.names("I") == w.names("G") == ["Ann Lee"]
+    w.s.data["G"].clear()
+    w.s.seed("G", "Bob", "Ray", ["6175550101"])
+    assert not w.plan().deletes
+
+
+def test_contents_shows_what_a_card_holds():
+    c = Contact(organization="Acme", job_title="CEO",
+                extras={"imageData": ("photo",), "postalAddresses": ("1 main st",)})
+    assert sc.contents(c) == "organization: Acme; job title: CEO; address: 1 main st; photo"
+    assert "note" in sc.contents(Contact())

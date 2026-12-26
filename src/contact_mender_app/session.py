@@ -19,6 +19,7 @@ class Facts:
     only_google: int
     numbers_to_fix: int
     possible_duplicates: int
+    ignored: int
 
     def lines(self):
         numbers = "1 phone number needs standardizing" if self.numbers_to_fix == 1 else (
@@ -30,6 +31,8 @@ class Facts:
             f"{self.both:,} are in both. {self.only_icloud:,} are only in iCloud and "
             f"{self.only_google:,} are only in Google.",
             f"{numbers}. {duplicates} will be left alone.",
+            "1 contact has no phone or email and is ignored." if self.ignored == 1 else
+            f"{self.ignored:,} contacts have no phone or email and are ignored.",
         ]
 
 
@@ -87,7 +90,7 @@ class Session:
             numbers_to_fix=sum(
                 engine.clean_phone(i.value, True, squashed) != [i.value]
                 for side in self.cards for c in side for i in c.phones),
-            possible_duplicates=plan.separate)
+            possible_duplicates=plan.separate, ignored=len(plan.ignored))
 
     def plan(self, direction, prefer="google"):
         """Plan a sync, or STANDARDIZE to rewrite the phone numbers in both accounts."""
@@ -96,7 +99,10 @@ class Session:
             state = self._read_state(self.containers)
             # Extras are only used for a one-way copy.
             cards = [[replace(c, extras={}) for c in side] for side in cards]
-        return engine.build_plan(*cards, state, True, prefer, direction)
+        plan = engine.build_plan(*cards, state, True, prefer, direction)
+        full = {c.id: c for side in self.cards for c in side}
+        plan.ignored = [(side, full[c.id]) for side, c in plan.ignored]
+        return plan
 
     def apply(self, plan, direction, progress=lambda done, total: None):
         """Back up, then write. Returns a list with each Failure."""
@@ -119,7 +125,7 @@ class Session:
 
 def rows(plan):
     """Table rows for each tab."""
-    out = {"add": [], "update": [], "delete": [], "review": [], "skipped": []}
+    out = {"add": [], "update": [], "delete": [], "review": [], "skipped": [], "ignored": []}
     for p in plan.pairs:
         base = {"include": "No" if p.skip else "Yes", "pair": p}
         if p.delete:
@@ -140,6 +146,8 @@ def rows(plan):
     for text in plan.warnings:
         name, _, detail = text.partition(": ")
         out["review"].append({"name": name, "change": detail})
+    out["ignored"] = [{"name": c.display, "account": LABEL[side], "change": engine.contents(c)}
+                      for side, c in plan.ignored]
     out["skipped"] = [{"name": n, "change": f"{number}: country not recognized"}
                       for n, number in plan.no_code]
     out["skipped"] += [{"name": n, "change": f"{number}: not a valid phone number, please check"}
