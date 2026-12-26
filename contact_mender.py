@@ -763,8 +763,7 @@ def explain_error(exc):
         # Core Data's private "not permitted" error. Contacts gives it when saving touches
         # a card with a note, because notes need an entitlement that Apple must grant.
         ("NSCocoaErrorDomain", 134092):
-            "Blocked by macOS, usually because the contact has a note. "
-            "Change it in the Contacts app.",
+            "Blocked by macOS, usually because it has a note. Edit it in Contacts.",
         ("CNErrorDomain", 100): "Contacts permission was refused.",
         ("CNErrorDomain", 102): "Apple does not let this app change one of the details.",
         ("CNErrorDomain", 200): "The contact no longer exists. Scan again.",

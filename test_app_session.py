@@ -4,7 +4,9 @@ import pytest
 import contact_mender as engine
 from contact_mender import SyncError
 from contact_mender_app.demo import DemoStore
-from contact_mender_app.session import ScanOutdated, Session, failure_rows, rows, totals
+from contact_mender_app.session import (
+    ScanOutdated, Session, apply_label, failure_rows, ignored_rows, number_changes, rows, totals,
+    work_sentence)
 
 
 @pytest.fixture
@@ -129,9 +131,59 @@ def test_sync_then_standardize_then_nothing_left(s, first):
     assert [p.value for p in ben.phones] == ["+16175550102"]
 
 
-@pytest.mark.parametrize("direction", ["to-google", "two-way"])
-def test_ignored_contacts_are_listed_with_their_contents(s, direction):
+def test_ignored_contacts_are_listed_with_their_contents(s):
     assert s.facts.ignored == 2
-    listed = {r["name"]: r["change"] for r in rows(s.plan(direction))["ignored"]}
+    listed = {r["name"]: r["change"] for r in ignored_rows(s.ignored)}
     assert listed["Lena Fox"] == "organization: Fox Design; photo"
     assert listed["Kurt Vale"].startswith("Only a name")
+
+
+def test_each_task_says_what_it_would_do(s):
+    offers = s.offers()
+    assert list(offers) == ["to-google", "to-icloud", "two-way", "standardize"]
+    for task, parts in offers.items():
+        assert parts == totals(s.plan(task, "icloud" if task == "to-icloud" else "google"))
+    assert not s.store.backups
+
+    def broken(containers):
+        raise SyncError("The accounts changed.")
+    s._read_state = broken
+    offers = s.offers()  # one task that can't be done doesn't hide the others
+    assert offers["two-way"] == "The accounts changed." and offers["to-google"]
+
+
+def test_wording():
+    parts = [(1200, "add to", "Google"), (3, "update in", "Google"), (1, "delete from", "iCloud")]
+    assert work_sentence(parts) == "Adds 1,200 and updates 3 in Google. Deletes 1 in iCloud."
+    assert apply_label(parts) == "Add 1,200, Update 3, Delete 1 Contacts"
+    assert apply_label([(9, "update in", "iCloud"), (9, "update in", "Google")]) == (
+        "Update 18 Contacts")
+    assert apply_label([(1, "update in", "iCloud")]) == "Update 1 Contact"
+    assert apply_label([]) == "Nothing to Change"
+
+
+def test_standardizing_lists_each_number_now_and_after(s):
+    listed = [(r["name"], r["account"], r["now"], r["after"])
+              for r in rows(s.plan("standardize"))["numbers"]]
+    assert ("Ben Okafor", "iCloud", "617-555-0102 x307", "+16175550102") in listed
+    assert ("Ben Okafor", "Google", "6175550102307", "+16175550102") in listed
+    assert len(listed) == s.facts.numbers_to_fix
+
+
+def test_removed_and_split_numbers_are_shown():
+    old = engine.Contact(phones=[engine.Item("617-555-0100", "", "a"),
+                                 engine.Item("617-555-0100 x5", "", "b"),
+                                 engine.Item("(212) 555-0101; (212) 555-0102", "", "c")])
+    assert number_changes(old, engine._normalized(old, True)) == [
+        ("617-555-0100", "+16175550100"),
+        ("617-555-0100 x5", "Removed: already on this contact"),
+        ("(212) 555-0101; (212) 555-0102", "+12125550101"),
+        ("(second number in the same field)", "+12125550102")]
+
+
+def test_overview_details_leave_out_zeros(s):
+    assert s.facts.details() == [
+        "4 only in iCloud", "5 only in Google", "1 possible duplicate, left alone",
+        "2 contacts ignored, without a phone or email"]
+    s.apply(s.plan("two-way"), "two-way")
+    assert s.scan().details() == ["2 contacts ignored, without a phone or email"]

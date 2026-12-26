@@ -2,7 +2,10 @@
 from dataclasses import dataclass, replace
 
 import contact_mender as engine
-from contact_mender import LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
+from contact_mender import DIRECTIONS, LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
+
+
+TASKS = (*DIRECTIONS[1:], TWO_WAY, STANDARDIZE)  # in the order they are offered
 
 
 class ScanOutdated(SyncError):
@@ -21,19 +24,19 @@ class Facts:
     possible_duplicates: int
     ignored: int
 
-    def lines(self):
-        numbers = "1 phone number needs standardizing" if self.numbers_to_fix == 1 else (
-            f"{self.numbers_to_fix:,} phone numbers need standardizing")
-        duplicates = "1 possible duplicate" if self.possible_duplicates == 1 else (
-            f"{self.possible_duplicates:,} possible duplicates")
-        return [
-            f"iCloud has {self.icloud:,} contacts and Google has {self.google:,}.",
-            f"{self.both:,} are in both. {self.only_icloud:,} are only in iCloud and "
-            f"{self.only_google:,} are only in Google.",
-            f"{numbers}. {duplicates} will be left alone.",
-            "1 contact has no phone or email and is ignored." if self.ignored == 1 else
-            f"{self.ignored:,} contacts have no phone or email and are ignored.",
-        ]
+    def details(self):
+        """The smaller print under the three big counts."""
+        def count(n, one, many):
+            return f"1 {one}" if n == 1 else f"{n:,} {many}"
+        out = [f"{n:,} only in {where}" for n, where in
+               ((self.only_icloud, "iCloud"), (self.only_google, "Google")) if n]
+        if self.possible_duplicates:
+            out.append(count(self.possible_duplicates, "possible duplicate", "possible duplicates")
+                       + ", left alone")
+        if self.ignored:
+            out.append(count(self.ignored, "contact", "contacts")
+                       + " ignored, without a phone or email")
+        return out
 
 
 class Session:
@@ -48,6 +51,7 @@ class Session:
         self.accounts = []      # (id, name, type) of every account found
         self.containers = None
         self.cards = None
+        self.ignored = []       # (side, card) without a phone or email
 
     def find_accounts(self):
         """Return True if iCloud and Google were recognized."""
@@ -80,6 +84,7 @@ class Session:
     def scan(self):
         self.cards = self._load()
         plan = engine.build_plan(*self.cards, {})
+        self.ignored = plan.ignored
         squashed = engine.find_squashed([c for side in self.cards for c in side])
         count = lambda test: sum(1 for p in plan.pairs if test(p.old["icloud"], p.old["google"]))
         return Facts(
@@ -104,6 +109,16 @@ class Session:
         plan.ignored = [(side, full[c.id]) for side, c in plan.ignored]
         return plan
 
+    def offers(self):
+        """What each task would do now: {task: totals, or the reason it can't be done}."""
+        out = {}
+        for task in TASKS:
+            try:
+                out[task] = totals(self.plan(task, "icloud" if task == "to-icloud" else "google"))
+            except SyncError as exc:
+                out[task] = str(exc)
+        return out
+
     def apply(self, plan, direction, progress=lambda done, total: None):
         """Back up, then write. Returns a list with each Failure."""
         plain = lambda cards: [
@@ -123,9 +138,17 @@ class Session:
         return engine.apply_plan(plan, self.store, self.containers, save, progress)
 
 
+def number_changes(old, new):
+    """[(now, after)] for each phone number that standardizing changes on a card."""
+    after = {i.uid: i.value for i in new.phones if i.uid}
+    out = [(i.value, after.get(i.uid, "Removed: already on this contact"))
+           for i in old.phones if after.get(i.uid) != i.value]
+    return out + [("(second number in the same field)", i.value) for i in new.phones if not i.uid]
+
+
 def rows(plan):
     """Table rows for each tab."""
-    out = {"add": [], "update": [], "delete": [], "review": [], "skipped": [], "ignored": []}
+    out = {"add": [], "update": [], "delete": [], "review": [], "skipped": [], "numbers": []}
     for p in plan.pairs:
         base = {"include": "No" if p.skip else "Yes", "pair": p}
         if p.delete:
@@ -143,16 +166,45 @@ def rows(plan):
                 out["add"].append(row | {"change": ", ".join(details) or "No phone or email"})
             else:
                 out["update"].append(row | {"change": engine.describe(old, new)})
+                out["numbers"] += [row | {"now": now, "after": after}
+                                   for now, after in number_changes(old, new)]
     for text in plan.warnings:
         name, _, detail = text.partition(": ")
         out["review"].append({"name": name, "change": detail})
-    out["ignored"] = [{"name": c.display, "account": LABEL[side], "change": engine.contents(c)}
-                      for side, c in plan.ignored]
+    out["foreign"] = out["review"]  # the only thing to review when standardizing
+    out["ignored"] = ignored_rows(plan.ignored)
     out["skipped"] = [{"name": n, "change": f"{number}: country not recognized"}
                       for n, number in plan.no_code]
     out["skipped"] += [{"name": n, "change": f"{number}: not a valid phone number, please check"}
                        for n, number in plan.invalid]
     return out
+
+
+def ignored_rows(ignored):
+    return [{"name": c.display, "account": LABEL[side], "change": engine.contents(c)}
+            for side, c in ignored]
+
+
+def work_sentence(parts):
+    """[(4, "add to", "Google"), (3, "update in", "Google")] -> "Adds 4 and updates 3 in Google." """
+    verbs = {"add to": "adds", "update in": "updates", "delete from": "deletes"}
+    out = []
+    for where in dict.fromkeys(w for _, _, w in parts):
+        work = " and ".join(f"{verbs[a]} {n:,}" for n, a, w in parts if w == where)
+        out.append(f"{work[0].upper()}{work[1:]} in {where}.")
+    return " ".join(out)
+
+
+def apply_label(parts):
+    """The words on the apply button: "Add 4, Update 3 Contacts"."""
+    counts = {}
+    for n, action, _ in parts:
+        verb = action.split()[0].capitalize()
+        counts[verb] = counts.get(verb, 0) + n
+    if not counts:
+        return "Nothing to Change"
+    work = ", ".join(f"{verb} {n:,}" for verb, n in counts.items())
+    return f"{work} Contact{'' if list(counts.values()) == [1] else 's'}"
 
 
 def failure_rows(failures):

@@ -11,16 +11,17 @@ app, or the command line version described below.
 
 Everything is started by you; the app never runs in the background.
 
-1. **Scan** reads both accounts and shows a summary. It changes nothing.
-2. **Choose** what to do:
+1. **Scan** reads both accounts. It changes nothing.
+2. **Overview** shows how many contacts each account has, and what each action would change:
    - **Copy iCloud into Google**, or **Copy Google into iCloud**: adds missing people and fills in
      missing details, including addresses, birthdays and photos. The other account is only read.
    - **Two-way**: makes both the same. After the first sync, deletions carry over too.
    - **Standardize Phone Numbers (E164)**: rewrites the phone numbers in both accounts and changes
      nothing else. It is separate from syncing, which copies numbers as they are written.
-3. **Look through** the changes and leave out any contact you don't want changed.
-4. **Apply** asks you to confirm, backs up both accounts, then writes. Anything that fails is
-   listed afterwards with the reason.
+3. **Review** lists every change. Leave out any contact you don't want changed.
+4. The **apply button** in the toolbar says what it will do, such as "Update 18 Contacts". It asks
+   you to confirm, backs up both accounts, then writes.
+5. **Results** lists anything that failed, with the reason.
 
 To do everything, sync first, then standardize.
 
