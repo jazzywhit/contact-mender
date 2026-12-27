@@ -18,7 +18,8 @@ Everything is started by you; the app never runs in the background.
    - **Two-way**: makes both the same. After the first sync, deletions carry over too.
    - **Standardize Phone Numbers (E164)**: rewrites the phone numbers in both accounts and changes
      nothing else. It is separate from syncing, which copies numbers as they are written.
-3. **Review** lists every change. Leave out any contact you don't want changed.
+3. **Review** lists every change. Clear a contact's checkbox to leave it out, or click a heading to
+   sort.
 4. The **apply button** in the toolbar says what it will do, such as "Update 18 Contacts". It asks
    you to confirm, backs up both accounts, then writes.
 5. **Results** lists anything that failed, with the reason.
@@ -174,7 +175,11 @@ They are readable only by your Mac user.
 ## Limits
 
 - **Notes are not synced, copied or backed up.** Apple only lets specially approved apps
-  read them. macOS may also refuse any change to a contact that has a note. If a card is deleted by the sync, its note goes too.
+  read them. macOS may also refuse any change to a contact that has a
+  note, even an empty one that Contacts does not show.
+  For those, the app can ask Apple's Contacts app to make the change instead. Click **Try One…** on
+  the results screen first. Once that works, later runs do it by themselves. To go back to asking,
+  delete `~/.contact_mender_contacts_app`. It can't add addresses or photos that way, or remove a number. If a card is deleted by the sync, its note goes too.
 - Photos, addresses, birthdays, links and labels are copied when a card is created in the
   other account. Later changes to them are not synced.
 - With both accounts on your iPhone, each person has two cards. iOS usually links them. To

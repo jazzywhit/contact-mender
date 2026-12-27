@@ -1,5 +1,7 @@
 """Small Mac touches that Toga has no setting for. Each one is safe to lose."""
-from rubicon.objc import SEL, ObjCClass
+from rubicon.objc import SEL, ObjCClass, ObjCInstance
+from rubicon.objc.runtime import add_method, objc_id
+from toga_cocoa.widgets.table import TogaTable
 
 
 def quiet(label):
@@ -20,6 +22,56 @@ def set_widths(table, widths, last=1200):
     native.columnAutoresizingStyle = 0  # keep these widths; scroll sideways if needed
     for n, width in enumerate((*widths, last)):
         native.tableColumns.objectAtIndex(n).width = width
+
+
+def _sort_changed(table, _cmd, _table, _old):
+    native = ObjCInstance(table)
+    chosen = native.sortDescriptors
+    if len(chosen):
+        first = chosen.objectAtIndex(0)
+        native.interface.sort_by(str(first.key), bool(first.ascending))
+
+
+# Toga's table has no sorting, so answer the message AppKit sends when a heading is clicked.
+add_method(TogaTable, "tableView:sortDescriptorsDidChange:", _sort_changed,
+           [None, objc_id, SEL, objc_id, objc_id])
+
+
+def make_sortable(table, keys):
+    """Let a click on each heading sort by that key. AppKit draws the arrow."""
+    columns = table._impl.native_table.tableColumns
+    for n, key in enumerate(keys):
+        columns.objectAtIndex(n).sortDescriptorPrototype = ObjCClass(
+            "NSSortDescriptor").sortDescriptorWithKey(key, ascending=True)
+
+
+def select_rows(table, indexes):
+    chosen = ObjCClass("NSMutableIndexSet").indexSet()
+    for n in indexes:
+        chosen.addIndex(n)
+    table._impl.native_table.selectRowIndexes(chosen, byExtendingSelection=False)
+
+
+def describe_checkbox(switch, text):
+    """What VoiceOver reads for a checkbox that shows no words."""
+    switch._impl.native.setAccessibilityLabel(text)
+
+
+def name_buttons(dialog, action, destructive=False):
+    """Name the confirming button after what it does.
+
+    When it also deletes something, it is marked as destructive and Return does not press it.
+    """
+    button = dialog._impl.native.buttons.objectAtIndex(0)
+    button.setTitle(action)
+    if destructive:
+        button.setHasDestructiveAction(True)
+        button.setKeyEquivalent("")
+    return dialog
+
+
+def set_subtitle(window, text):
+    window._impl.native.setSubtitle(text)
 
 
 def _toolbar_items(command):
@@ -48,8 +100,8 @@ def toolbar_text(command, text, prominent=False):
         native.setTitle(text)
     for item in _toolbar_items(command):
         item.setBordered(True)
-        if prominent and item.respondsToSelector(SEL("setStyle:")):
-            item.setStyle(1)
+        if item.respondsToSelector(SEL("setStyle:")):
+            item.setStyle(1 if prominent else 0)
 
 
 def keep_size(window, change):
@@ -58,3 +110,8 @@ def keep_size(window, change):
     frame = native.frame
     change()
     native.setFrame(frame, display=True)
+
+
+def reveal(path):
+    """Select a file in Finder."""
+    ObjCClass("NSWorkspace").sharedWorkspace.selectFile(str(path), inFileViewerRootedAtPath="")

@@ -828,3 +828,36 @@ def test_contents_shows_what_a_card_holds():
                 extras={"imageData": ("photo",), "postalAddresses": ("1 main st",)})
     assert sc.contents(c) == "organization: Acme; job title: CEO; address: 1 main st; photo"
     assert "note" in sc.contents(Contact())
+
+
+def test_log_says_what_was_saved_and_why_the_rest_failed(w, caplog):
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    w.s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    w.s.seed("G", "Cat", "Poe", ["617-555-0102"])
+    real = w.s.update
+
+    def update(old, new, source_id=None):
+        if new.display == "Ann Lee":
+            raise sc.SaveError("Cocoa error", "NSCocoaErrorDomain", 134092)
+        real(old, new, source_id)
+    w.s.update = update
+    with caplog.at_level("INFO", logger=sc.log.name):
+        w.standardize()
+    text = caplog.text
+    assert "SAVED   [iCloud] update Bob Ray" in text and "SAVED   [Google] update Cat Poe" in text
+    assert "FAILED  [iCloud] update Ann Lee" in text and "NSCocoaErrorDomain 134092" in text
+    assert "RESULT  iCloud: 1 saved, 1 failed" in text and "RESULT  Google: 1 saved, 0 failed" in text
+    assert "REASON  1 x Blocked by macOS" in text
+
+
+def test_a_change_the_server_undoes_is_reported(w):
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    b = w.s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    plan = w.plan(sc.STANDARDIZE)
+    sc.apply_standardize(plan, w.s, CONTAINERS, w.state, w._save)
+    cards = lambda: [list(w.s.data[x].values()) for x in "IG"]
+    assert sc.not_kept(plan, *cards()) == []
+    w.s.edit("I", b, phones=[Item("617-555-0101")])
+    (f,) = sc.not_kept(plan, *cards())
+    assert f.name == "Bob Ray" and "changed it back" in f.reason
+    assert f.detail == "expected +16175550101; found 617-555-0101"

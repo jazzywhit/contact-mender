@@ -14,6 +14,7 @@ import json
 import logging
 import logging.handlers
 import os
+import platform
 import re
 import sys
 import threading
@@ -27,6 +28,8 @@ import phonenumbers
 
 HOME = Path.home()
 STATE_PATH = HOME / ".contact_mender_state.json"
+# Written once the Contacts app has fixed one contact, so later runs can use it directly.
+CONTACTS_APP_PATH = HOME / ".contact_mender_contacts_app"
 CONFIG_PATH = HOME / ".contact_mender_config.json"
 BACKUP_DIR = HOME / ".contact_mender_backups"
 LOG_PATH = HOME / "Library/Logs/contact-mender.log"
@@ -454,6 +457,7 @@ class PairPlan:
     entry: dict = None      # existing state entry, if any
     delete: str = None      # side to delete from
     skip: bool = False      # left out by the user; retried on the next run
+    saved: list = field(default_factory=list)  # sides that were written
 
     @property
     def display(self):
@@ -738,6 +742,9 @@ def report(plan, emit, dry_run=False):
 
 # --------------------------------------------------------------- applying
 
+BLOCKED = 134092
+
+
 class SaveError(Exception):
     """Contacts refused a change. Keeps Apple's error code so it can be explained."""
 
@@ -755,6 +762,13 @@ class Failure:
     reason: str  # in plain words
     detail: str  # the original error
     card_id: str = ""
+    code: int = 0  # Apple's error code, if there is one
+    pair: object = field(default=None, repr=False)  # the PairPlan it belongs to
+
+    @property
+    def blocked(self):
+        """Refused by macOS, but the Contacts app itself may be able to do it."""
+        return self.code == BLOCKED and self.action == "Update"
 
 
 def explain_error(exc):
@@ -762,8 +776,8 @@ def explain_error(exc):
     known = {
         # Core Data's private "not permitted" error. Contacts gives it when saving touches
         # a card with a note, because notes need an entitlement that Apple must grant.
-        ("NSCocoaErrorDomain", 134092):
-            "Blocked by macOS, usually because it has a note. Edit it in Contacts.",
+        ("NSCocoaErrorDomain", BLOCKED):
+            "Blocked by macOS, usually because it has a note, even an empty one.",
         ("CNErrorDomain", 100): "Contacts permission was refused.",
         ("CNErrorDomain", 102): "Apple does not let this app change one of the details.",
         ("CNErrorDomain", 200): "The contact no longer exists. Scan again.",
@@ -781,6 +795,8 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
     the next run instead of being mistaken for an edit or a deletion.
     """
     entries, failures = [], []
+    for p in plan.pairs:
+        p.saved.clear()
     pending = [p.entry for p in plan.pairs if p.entry]
 
     def flush():
@@ -794,6 +810,8 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                     pass
                 elif p.delete:
                     store.delete(p.old[p.delete])
+                    p.saved.append(p.delete)
+                    log.info("SAVED   [%s] delete %s", LABEL[p.delete], p.display)
                     entry = None
                 else:
                     entry = _write_pair(p, store, containers)
@@ -801,10 +819,11 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                 side = p.delete or getattr(exc, "side", SIDES[0])
                 action = "Delete" if p.delete else "Update" if p.old[side] else "Add"
                 f = Failure(p.display, side, action, explain_error(exc), str(exc),
-                            p.old[side].id if p.old[side] else "")
+                            p.old[side].id if p.old[side] else "", getattr(exc, "code", 0), p)
                 failures.append(f)
-                log.error("FAILED  [%s] %s %s: %s (%s)", LABEL[side], action.lower(), f.name,
-                          f.reason, f.detail)
+                log.error("FAILED  [%s] %s %s: %s [%s %s] %s", LABEL[side], action.lower(), f.name,
+                          f.reason, getattr(exc, "domain", "") or type(exc).__name__, f.code,
+                          f.detail)
                 entry = getattr(exc, "partial_entry", p.entry)
             if p.entry:
                 pending.remove(p.entry)
@@ -815,7 +834,50 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                 flush()
     finally:
         flush()
+        log_result(plan, failures)
     return failures
+
+
+def log_start(task):
+    """Mark where a run begins, with what is needed to make sense of its errors."""
+    log.info("START   %s | macOS %s | Python %s", task, platform.mac_ver()[0],
+             platform.python_version())
+
+
+def log_result(plan, failures):
+    """The outcome in a few lines: how many were saved, and each reason for failing."""
+    for side in SIDES:
+        saved = sum(side in p.saved for p in plan.pairs)
+        failed = sum(f.side == side for f in failures)
+        if saved or failed:
+            log.info("RESULT  %s: %d saved, %d failed", LABEL[side], saved, failed)
+    for (reason, code), n in Counter((f.reason, f.code) for f in failures).most_common():
+        log.info("REASON  %d x %s [%s]", n, reason, code)
+
+
+def not_kept(plan, icloud, google):
+    """Compare a fresh scan with what was saved. Returns a Failure for each lost change.
+
+    A save can be accepted and still be undone, for example by the account's server.
+    """
+    now = {c.id: c for c in [*icloud, *google]}
+    out = []
+    for p in plan.pairs:
+        for side in p.saved:
+            if p.delete or not p.old[side]:
+                continue  # a new card's id is not known here
+            card = now.get(p.old[side].id)
+            values = lambda c: Counter(i.value for i in c.phones + c.emails)
+            if card is None or values(card) != values(p.new[side]):
+                found = ", ".join(values(card)) if card else "no such contact"
+                out.append(Failure(p.new[side].display, side, "Update",
+                                   "Saved, but the account changed it back.",
+                                   f"expected {', '.join(values(p.new[side]))}; found {found}",
+                                   p.old[side].id))
+                log.error("LOST    [%s] update %s: %s", LABEL[side], out[-1].name, out[-1].detail)
+    if any(p.saved for p in plan.pairs):
+        log.info("CHECK   %d saved change(s) were not kept", len(out))
+    return out
 
 
 def note_new_numbers(state, plan, failures):
@@ -872,6 +934,10 @@ def _write_pair(p, store, containers):
                 store.update(p.old[side], p.new[side], ids[SIDES[1 - SIDES.index(side)]])
                 wrote[side] = now
             bases[side] = p.new[side].snapshot()
+            if p.writes(side):
+                p.saved.append(side)
+                log.info("SAVED   [%s] %s %s", LABEL[side], "update" if p.old[side] else "add",
+                         p.new[side].display)
         except Exception as exc:
             # Keep the old bases for both sides so the whole merge is redone.
             exc.partial_entry = p.entry
@@ -1320,6 +1386,7 @@ def run(args, store):
             print("Stopped. Nothing was changed.")
             return 0
         plan = make_plan(choice)
+    log_start("standardize" if args.standardize else args.direction)
     if plan.has_changes:
         store.backup(containers)
     report(plan, log.info)

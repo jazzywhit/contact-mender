@@ -5,7 +5,7 @@ import contact_mender as engine
 from contact_mender import SyncError
 from contact_mender_app.demo import DemoStore
 from contact_mender_app.session import (
-    ScanOutdated, Session, apply_label, failure_rows, ignored_rows, number_changes, rows, totals,
+    ScanOutdated, Session, apply_label, confirm_label, failure_rows, ignored_rows, number_changes, rows, totals,
     work_sentence)
 
 
@@ -71,7 +71,7 @@ def test_left_out_contact_is_not_written(s):
     s.apply(plan, "to-google", lambda done, total: seen.append((done, total)))
     assert "Chloe Park" not in {c.display for c in s.store.data["G"].values()}
     assert seen[-1][0] == seen[-1][1] == len(plan.pairs)
-    assert next(r for r in rows(plan)["add"] if r["name"] == "Chloe Park")["include"] == "No"
+    assert next(r for r in rows(plan)["add"] if r["name"] == "Chloe Park")["pair"].skip
 
 
 def test_change_after_scan_stops_everything(s):
@@ -187,3 +187,9 @@ def test_overview_details_leave_out_zeros(s):
         "2 contacts ignored, without a phone or email"]
     s.apply(s.plan("two-way"), "two-way")
     assert s.scan().details() == ["2 contacts ignored, without a phone or email"]
+
+
+def test_the_confirming_button_says_what_it_does():
+    assert confirm_label([(18, "update in", "iCloud")]) == "Update 18"
+    assert confirm_label([(1, "delete from", "Google")]) == "Delete 1"
+    assert confirm_label([(4, "add to", "Google"), (3, "update in", "Google")]) == "Apply Changes"

@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 
 import contact_mender as engine
 from contact_mender import DIRECTIONS, LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
+from contact_mender_app.contacts_app import ContactsApp, NotSupported
 
 
 TASKS = (*DIRECTIONS[1:], TWO_WAY, STANDARDIZE)  # in the order they are offered
@@ -43,11 +44,12 @@ class Session:
     """One scan, and the choices made from it. Nothing is written until apply()."""
 
     def __init__(self, store, save_state=engine.save_state, read_state=engine.checked_state,
-                 config=None):
+                 config=None, contacts_app=None):
         self.store = store
         self._save_state = save_state
         self._read_state = read_state
         self._config = config
+        self.contacts_app = contacts_app or ContactsApp()
         self.accounts = []      # (id, name, type) of every account found
         self.containers = None
         self.cards = None
@@ -128,6 +130,7 @@ class Session:
         if plain(self._load()) != plain(self.cards):
             raise ScanOutdated("Your contacts changed since the scan. Nothing was written. "
                                "Check the new summary and apply again.")
+        engine.log_start(direction)
         self.store.backup(self.containers)
         engine.report(plan, engine.log.info)
         if direction == STANDARDIZE:
@@ -136,6 +139,75 @@ class Session:
                                             progress)
         save = self._save_state if direction == TWO_WAY else (lambda state: None)
         return engine.apply_plan(plan, self.store, self.containers, save, progress)
+
+    def check(self, plan):
+        """After a fresh scan: a Failure for each saved change that is no longer there."""
+        return engine.not_kept(plan, *self.cards)
+
+    def _write_other_side(self, fixed, failures):
+        """A blocked change also holds back the same contact in the other account. Make it now."""
+        p = fixed.pair
+        side = next(s for s in SIDES if s != fixed.side)
+        old, new = p.old[side], p.new[side]
+        if new is None or side in p.saved or not p.writes(side) or any(
+                f.pair is p and f.side == side for f in failures):
+            return
+        source = p.old[fixed.side].id
+        try:
+            if old is None:
+                self.store.add(new, source, self.containers[side])
+            else:
+                try:
+                    self.store.update(old, new, source)
+                except engine.SaveError as exc:
+                    if exc.code != engine.BLOCKED:
+                        raise
+                    self.contacts_app.update(old, new)
+        except Exception as exc:
+            failures.append(engine.Failure(
+                p.display, side, "Update" if old else "Add", engine.explain_error(exc), str(exc),
+                old.id if old else "", getattr(exc, "code", 0), p))
+            engine.log.error("FAILED  [%s] %s: %s", LABEL[side], p.display, exc)
+            if isinstance(exc, SyncError):
+                raise
+        else:
+            p.saved.append(side)
+            engine.log.info("SAVED   [%s] %s", LABEL[side], p.display)
+
+    def fix_blocked(self, plan, task, todo, failures, progress=lambda done, total: None):
+        """Make blocked changes through the Contacts app. Fixed ones leave the failures list."""
+        engine.log.info("START   Contacts app | %d blocked change(s)", len(todo))
+        fixed = in_a_row = 0
+        try:
+            for n, f in enumerate(todo):
+                old, new = f.pair.old[f.side], f.pair.new[f.side]
+                try:
+                    self.contacts_app.update(old, new)
+                except SyncError:
+                    raise  # nothing can work until this is sorted out
+                except Exception as exc:
+                    f.code, f.reason, f.detail = 0, str(exc), type(exc).__name__
+                    engine.log.error("FAILED  [%s] Contacts app %s: %s [%s]", LABEL[f.side],
+                                     f.name, f.reason, f.detail)
+                    in_a_row = 0 if isinstance(exc, NotSupported) else in_a_row + 1
+                    if in_a_row == 5:
+                        raise SyncError("Stopped after 5 failures in a row in the Contacts app. "
+                                        "The reasons are in the list.") from None
+                else:
+                    in_a_row = 0
+                    fixed += 1
+                    failures.remove(f)
+                    f.pair.saved.append(f.side)
+                    engine.log.info("SAVED   [%s] Contacts app %s", LABEL[f.side], f.name)
+                    self._write_other_side(f, failures)
+                progress(n + 1, len(todo))
+        finally:
+            engine.log.info("RESULT  Contacts app: %d saved", fixed)
+            if fixed and task == STANDARDIZE:
+                state = self._read_state(self.containers)
+                if state:
+                    self._save_state(engine.note_new_numbers(state, plan, failures))
+        return fixed
 
 
 def number_changes(old, new):
@@ -150,7 +222,7 @@ def rows(plan):
     """Table rows for each tab."""
     out = {"add": [], "update": [], "delete": [], "review": [], "skipped": [], "numbers": []}
     for p in plan.pairs:
-        base = {"include": "No" if p.skip else "Yes", "pair": p}
+        base = {"pair": p}
         if p.delete:
             out["delete"].append(base | {"name": p.old[p.delete].display,
                                          "account": LABEL[p.delete],
@@ -207,10 +279,16 @@ def apply_label(parts):
     return f"{work} Contact{'' if list(counts.values()) == [1] else 's'}"
 
 
+def confirm_label(parts):
+    """One or two words for the confirming button: "Update 18"."""
+    label = apply_label(parts).removesuffix("s").removesuffix(" Contact")
+    return "Apply Changes" if "," in label else label
+
+
 def failure_rows(failures):
     """Table rows for the changes that did not work."""
-    return [{"name": f.name, "account": LABEL[f.side], "action": f.action,
-             "reason": f"{f.reason} ({f.detail})" if f.detail not in f.reason else f.reason}
+    return [{"name": f.name, "account": LABEL[f.side], "action": f.action, "failure": f,
+             "reason": f"{f.reason} (error {f.code})" if f.code else f.reason}
             for f in failures]
 
 

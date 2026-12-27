@@ -78,6 +78,11 @@ class DemoStore:
         box = next(b for b in self.data if old.id in self.data[b])
         self._keep(box, old.id, new)
 
+    def fix(self, old, new):
+        """What the Contacts app would do for a blocked card."""
+        box = next(b for b in self.data if old.id in self.data[b])
+        self._keep(box, old.id, new)
+
     def delete(self, old):
         for cards in self.data.values():
             cards.pop(old.id, None)
@@ -87,3 +92,11 @@ class DemoStore:
 
     def read_state(self, containers):
         return self.state
+
+
+class DemoContactsApp:
+    """Stands in for Apple's Contacts app."""
+    settle = 0
+
+    def __init__(self, store):
+        self.update = store.fix
