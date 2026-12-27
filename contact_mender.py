@@ -28,7 +28,8 @@ import phonenumbers
 
 HOME = Path.home()
 STATE_PATH = HOME / ".contact_mender_state.json"
-# Written once the Contacts app has fixed one contact, so later runs can use it directly.
+# Written once a person has checked a contact that the Contacts app fixed, note included. From
+# then on it is used without asking first.
 CONTACTS_APP_PATH = HOME / ".contact_mender_contacts_app"
 CONFIG_PATH = HOME / ".contact_mender_config.json"
 BACKUP_DIR = HOME / ".contact_mender_backups"

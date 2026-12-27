@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 
 import contact_mender as engine
 from contact_mender import DIRECTIONS, LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
-from contact_mender_app.contacts_app import ContactsApp, NotSupported
+from contact_mender_app.contacts_app import ContactsApp, NoteChanged, NotSupported
 
 
 TASKS = (*DIRECTIONS[1:], TWO_WAY, STANDARDIZE)  # in the order they are offered
@@ -50,6 +50,8 @@ class Session:
         self._read_state = read_state
         self._config = config
         self.contacts_app = contacts_app or ContactsApp()
+        self.note = None   # the last fixed contact's note, before and after
+        self.stop = False  # set from the window to end a long run early
         self.accounts = []      # (id, name, type) of every account found
         self.containers = None
         self.cards = None
@@ -178,11 +180,21 @@ class Session:
         """Make blocked changes through the Contacts app. Fixed ones leave the failures list."""
         engine.log.info("START   Contacts app | %d blocked change(s)", len(todo))
         fixed = in_a_row = 0
+        self.stop, self.note = False, None
         try:
             for n, f in enumerate(todo):
+                if self.stop:
+                    engine.log.info("STOPPED by the user, %d left", len(todo) - n)
+                    break
                 old, new = f.pair.old[f.side], f.pair.new[f.side]
                 try:
-                    self.contacts_app.update(old, new)
+                    self.note = self.contacts_app.update(old, new)
+                except NoteChanged as exc:
+                    self.note = exc.note
+                    f.code, f.reason = 0, str(exc)  # the change itself was made: don't repeat it
+                    engine.log.error("FAILED  [%s] Contacts app %s: the note is different",
+                                     LABEL[f.side], f.name)
+                    raise
                 except SyncError:
                     raise  # nothing can work until this is sorted out
                 except Exception as exc:

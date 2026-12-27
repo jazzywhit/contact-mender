@@ -99,4 +99,13 @@ class DemoContactsApp:
     settle = 0
 
     def __init__(self, store):
-        self.update = store.fix
+        self.store = store
+        self.notes = {"i8": "Met at the design fair in May.\nPrefers email."}
+
+    def update(self, old, new):
+        self.store.fix(old, new)
+        note = self.notes.get(old.id, "")
+        return {"before": note, "after": note}
+
+    def show(self, card):
+        pass

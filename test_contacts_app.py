@@ -206,3 +206,48 @@ def test_waits_once_for_contacts_to_load(monkeypatch):
     app.update(old, change_first(old, "+16175550100"))
     app.update(old, change_first(old, "+16175550100"))
     assert len(tries) == 3
+
+
+def test_the_note_is_compared_and_a_difference_stops_everything(monkeypatch, s):
+    old = card(["617-555-0100"])
+    new = change_first(old, "+16175550100")
+    answers = iter(['{"before": "Hi", "after": "Hi"}', '{"before": "Hi", "after": ""}'])
+    monkeypatch.setattr(ca.subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
+        args, 0, next(answers) if "osascript" in args[0] else "", ""))
+    app = ca.ContactsApp()
+    assert app.update(old, new) == {"before": "Hi", "after": "Hi"}
+    with pytest.raises(ca.NoteChanged, match="note is different"):
+        app.update(old, new)
+
+    plan = s.plan("standardize")
+    failures = s.apply(plan, "standardize")
+    tried = []
+
+    def changed(old, new):
+        tried.append(old.id)
+        raise ca.NoteChanged({"before": "Hi", "after": ""})
+    s.contacts_app.update = changed
+    with pytest.raises(SyncError):
+        s.fix_blocked(plan, "standardize", list(failures), failures)
+    assert len(tried) == 1 and s.note["after"] == ""
+    assert not failures[0].blocked and failures[1].blocked  # the first one is not repeated
+
+
+def test_the_real_script_returns_the_note():
+    old = card(["1"])
+    js = ca.CHANGE + FAKE + (
+        "const state = {phones: [{id: 'p0', value: '1'}], emails: [], note: 'Two\\nlines'};"
+        f"change(fakeApp(state), {json.dumps(ca.make_job(old, change_first(old, '2')))});")
+    out = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", js],
+                         capture_output=True, text=True, timeout=30)
+    assert json.loads(out.stdout) == {"before": "Two\nlines", "after": "Two\nlines"}, out.stderr
+
+
+def test_a_long_run_can_be_stopped(s):
+    plan = s.plan("standardize")
+    failures = s.apply(plan, "standardize")
+
+    def progress(done, total):
+        s.stop = True
+    assert s.fix_blocked(plan, "standardize", list(failures), failures, progress) == 1
+    assert len(failures) == 1 and failures[0].blocked  # still there to continue with

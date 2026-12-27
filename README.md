@@ -177,8 +177,9 @@ They are readable only by your Mac user.
 - **Notes are not synced, copied or backed up.** Apple only lets specially approved apps
   read them. macOS may also refuse any change to a contact that has a
   note, even an empty one that Contacts does not show.
-  For those, the app can ask Apple's Contacts app to make the change instead. Click **Try One…** on
-  the results screen first. Once that works, later runs do it by themselves. To go back to asking,
+  For those, the app offers to have Apple's Contacts app make the change instead. You try one contact,
+  check that its note is the same as before, and then fix the rest. After that, later runs do it by
+  themselves. Notes are read only to compare them, and never logged or saved. To go back to asking,
   delete `~/.contact_mender_contacts_app`. It can't add addresses or photos that way, or remove a number. If a card is deleted by the sync, its note goes too.
 - Photos, addresses, birthdays, links and labels are copied when a card is created in the
   other account. Later changes to them are not synced.

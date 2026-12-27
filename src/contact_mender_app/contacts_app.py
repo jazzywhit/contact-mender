@@ -1,8 +1,8 @@
 """Change a contact through Apple's Contacts app.
 
 macOS blocks other apps from saving a contact that has a note. The Contacts app may, and it
-can be scripted. Values are changed in place; nothing is ever removed, and notes are never
-read or written.
+can be scripted. Values are changed in place and nothing is ever removed. The note is read
+before and after to check that it stayed the same. It is never written, logged or saved.
 """
 import json
 import subprocess
@@ -17,6 +17,15 @@ DENIED = "-1743"
 
 class NotSupported(Exception):
     """A change this route does not make."""
+
+
+class NoteChanged(SyncError):
+    """The note is not what it was. Nothing more should be changed until someone looks."""
+
+    def __init__(self, note):
+        super().__init__("The change was made, but the contact's note is different now. Everything "
+                         "was stopped. Check this contact in Contacts.")
+        self.note = note
 
 
 class ContactsAppError(Exception):
@@ -35,6 +44,8 @@ function change(app, job) {
   }
   const list = kind => kind === 'phones' ? person.phones : person.emails;
   const values = kind => list(kind).value().map(clean);
+  const note = () => { const v = person.note(); return v === null || v === undefined ? '' : String(v); };
+  const before = note();
 
   const steps = [];
   for (const kind of ['phones', 'emails']) {
@@ -76,7 +87,7 @@ function change(app, job) {
     try { app.save(); } catch (ignored) {}
     throw e;
   }
-  return 'ok';
+  return JSON.stringify({before: before, after: note()});
 }
 """
 RUN = r"""
@@ -120,6 +131,7 @@ class ContactsApp:
         self.opened = False
 
     def update(self, old, new):
+        """Make the change. Returns the contact's note: {"before": text, "after": text}."""
         job = make_job(old, new)
         if self.opened:
             return self.run(job)
@@ -127,12 +139,12 @@ class ContactsApp:
         subprocess.run(["/usr/bin/open", "-g", "-j", "-a", "Contacts"], check=False)
         self.opened = True
         try:
-            self.run(job)
+            return self.run(job)
         except ContactsAppError as exc:
             if "not found" not in str(exc):
                 raise
             time.sleep(self.warm_up)  # it may still be loading
-            self.run(job)
+            return self.run(job)
 
     def run(self, job):
         try:
@@ -147,6 +159,14 @@ class ContactsApp:
         if DENIED in error or "not authori" in error.lower():
             raise SyncError("macOS did not allow control of the Contacts app. Turn it on in System "
                             "Settings > Privacy & Security > Automation, then try again.")
-        if done.returncode or done.stdout.strip() != "ok":
+        if done.returncode:
             text = error.split("Error: ")[-1].rsplit(" (-", 1)[0]
             raise ContactsAppError(text or "The Contacts app did not make the change.")
+        note = json.loads(done.stdout)
+        if note["before"] != note["after"]:
+            raise NoteChanged(note)
+        return note
+
+    def show(self, card):
+        """Open a contact in the Contacts app, in front."""
+        subprocess.run(["/usr/bin/open", f"addressbook://{card.id}"], check=False)

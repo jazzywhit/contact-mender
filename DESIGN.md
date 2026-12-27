@@ -54,8 +54,26 @@ Apple's advice are paraphrased; the linked page is the authority, and it changes
 | The confirming button names the action ("Update 18"), never "OK". The other is "Cancel". | [Alerts](https://developer.apple.com/design/human-interface-guidelines/alerts): "OK" is unclear when confirming. |
 | If contacts would be deleted, the button is marked destructive and Return does not press it. | Alerts: use the destructive style when the deletion isn't what people deliberately chose, and leave out a default button to encourage reading. |
 | Results appear in the window. Alerts are for confirming and for problems that stop the work. | Alerts: avoid interrupting people only to inform them. |
-| Failures say what went wrong in plain words, and the way to fix them sits above the list. | [Writing](https://developer.apple.com/design/human-interface-guidelines/writing): put help close to the problem, and say what to do. |
+| Failures that need a person are listed, with what went wrong in plain words. | [Writing](https://developer.apple.com/design/human-interface-guidelines/writing): put help close to the problem, and say what to do. |
 | The progress bar shows real progress as soon as the total is known. | [Progress indicators](https://developer.apple.com/design/human-interface-guidelines/progress-indicators): switch to a determinate bar when possible. |
+
+### Fixing what macOS blocked
+
+macOS stops apps from saving a contact that has a note. Getting past that is a guided task, not a
+list of errors:
+
+1. **Explain.** What happened, that nothing is wrong, and that there is another way.
+2. **Try one.** Pick a contact and see exactly what will change. Only that contact is changed.
+3. **Check it.** Show the note before and after, side by side, and ask if the contact looks right.
+4. **Fix the rest.** Say how many and how long, and allow stopping at any time.
+
+| Decision | Why |
+|---|---|
+| One question on each screen, with the main button last. The list of contacts is behind "Show List". | [Layout](https://developer.apple.com/design/human-interface-guidelines/layout): progressive disclosure. The goal is to fix contacts, not to read a table. |
+| No separate alert before trying one: the screen already says what will happen, and the button names it. | Alerts: use them sparingly, for things people might not expect. |
+| Only a person's "Looks Right" unlocks the rest. The app's own checks are not enough. | Our choice: notes can't be restored from our backups. |
+| Each note is compared before and after, and a difference stops the run. | Our choice, for the same reason. |
+| The long step shows real progress and has a Stop button. | [Progress indicators](https://developer.apple.com/design/human-interface-guidelines/progress-indicators): let people judge how long is left, and halt when it is safe. |
 
 ### Text and color
 
