@@ -2,7 +2,7 @@
 import time
 from dataclasses import replace
 
-from contact_mender import Contact, Item, SaveError
+from contact_mender import Contact, HasNote, Item, SaveError
 
 
 def _card(cid, given, family, phones=(), emails=(), **kw):
@@ -37,6 +37,7 @@ class DemoStore:
         icloud.append(_card("i7", "Kurt", "Vale"))  # ignored: no phone or email
         google.append(_card("g9", "Lena", "Fox", organization="Fox Design",
                             extras={"imageData": ("photo",)}))
+        self.noted = set()
         self.blocked = set()
         if blocked:  # someone whose card macOS refuses to save, to show a failure
             icloud.append(_card("i8", "Jonah", "Weiss", ["(617) 555-0108"], ["jonah@example.com"]))
@@ -46,6 +47,9 @@ class DemoStore:
         self.state = {}
         self.backups = 0
         self._next = 100
+
+    def access(self, ask=False):
+        return "on"
 
     def ensure_access(self):
         pass
@@ -73,6 +77,8 @@ class DemoStore:
         return cid
 
     def update(self, old, new, source_id=None):
+        if old.id in self.noted:
+            raise HasNote()
         if old.id in self.blocked:
             raise SaveError("Cocoa error 134092", "NSCocoaErrorDomain", 134092)
         box = next(b for b in self.data if old.id in self.data[b])
@@ -106,6 +112,12 @@ class DemoContactsApp:
         self.store.fix(old, new)
         note = self.notes.get(old.id, "")
         return {"before": note, "after": note}
+
+    def with_notes(self, ids):
+        return set(ids) & set(self.notes), 0
+
+    def access(self, ask=False):
+        return "on"
 
     def show(self, card):
         pass

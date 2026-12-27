@@ -3,7 +3,7 @@ import pytest
 
 import contact_mender as engine
 from contact_mender import SyncError
-from contact_mender_app.demo import DemoStore
+from contact_mender_app.demo import DemoContactsApp, DemoStore
 from contact_mender_app.session import (
     ScanOutdated, Session, apply_label, confirm_label, failure_rows, ignored_rows, number_changes, rows, totals,
     work_sentence)
@@ -13,7 +13,8 @@ from contact_mender_app.session import (
 def s():
     store = DemoStore()
     store.delay = 0
-    session = Session(store, store.save_state, store.read_state, config={})
+    session = Session(store, store.save_state, store.read_state, config={},
+                contacts_app=DemoContactsApp(store))
     assert session.find_accounts()
     session.facts = session.scan()
     return session
@@ -85,7 +86,8 @@ def test_change_after_scan_stops_everything(s):
 def test_unknown_accounts_can_be_chosen():
     store = DemoStore()
     store.containers = lambda: [("I", "Card", 3), ("G", "", 3)]
-    s = Session(store, config={})
+    s = Session(store, config={},
+                contacts_app=DemoContactsApp(store))
     assert not s.find_accounts()
     a, b = s.account_choices().values()
     with pytest.raises(SyncError):
@@ -99,13 +101,16 @@ def test_unknown_accounts_can_be_chosen():
 def test_failures_are_listed_and_the_rest_is_applied(direction, accounts):
     store = DemoStore(blocked=True)
     store.delay = 0
-    s = Session(store, store.save_state, store.read_state, config={})
+    s = Session(store, store.save_state, store.read_state, config={},
+                contacts_app=DemoContactsApp(store))
     s.find_accounts()
     s.scan()
     listed = failure_rows(s.apply(s.plan(direction, "google"), direction))
     assert [(r["name"], r["account"], r["action"]) for r in listed] == [
         ("Jonah Weiss", a, "Update") for a in accounts]
-    assert "note" in listed[0]["reason"] and "134092" in listed[0]["reason"]
+    assert "note" in listed[0]["reason"]
+    # The demo's iCloud card is known to have a note, so nothing was tried and no error came back.
+    assert ("134092" in listed[0]["reason"]) == (accounts == ["Google"])
     s.scan()
     left = [r["name"] for tab in ("add", "update") for r in
             rows(s.plan(direction, "google"))[tab]]

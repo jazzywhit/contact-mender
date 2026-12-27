@@ -754,6 +754,13 @@ class SaveError(Exception):
         self.domain, self.code = domain, code
 
 
+class HasNote(SaveError):
+    """Not tried: macOS only lets the Contacts app change a contact that has a note."""
+
+    def __init__(self):
+        super().__init__("has a note", "NSCocoaErrorDomain", BLOCKED)
+
+
 @dataclass
 class Failure:
     """One change that did not work."""
@@ -765,6 +772,7 @@ class Failure:
     card_id: str = ""
     code: int = 0  # Apple's error code, if there is one
     pair: object = field(default=None, repr=False)  # the PairPlan it belongs to
+    noted: bool = False  # not tried yet, because the contact is known to have a note
 
     @property
     def blocked(self):
@@ -774,6 +782,8 @@ class Failure:
 
 def explain_error(exc):
     """Say in plain words why a change failed."""
+    if isinstance(exc, HasNote):
+        return "Has a note, so only the Contacts app can change it."
     known = {
         # Core Data's private "not permitted" error. Contacts gives it when saving touches
         # a card with a note, because notes need an entitlement that Apple must grant.
@@ -820,11 +830,15 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
                 side = p.delete or getattr(exc, "side", SIDES[0])
                 action = "Delete" if p.delete else "Update" if p.old[side] else "Add"
                 f = Failure(p.display, side, action, explain_error(exc), str(exc),
-                            p.old[side].id if p.old[side] else "", getattr(exc, "code", 0), p)
+                            p.old[side].id if p.old[side] else "", getattr(exc, "code", 0), p,
+                            isinstance(exc, HasNote))
                 failures.append(f)
-                log.error("FAILED  [%s] %s %s: %s [%s %s] %s", LABEL[side], action.lower(), f.name,
-                          f.reason, getattr(exc, "domain", "") or type(exc).__name__, f.code,
-                          f.detail)
+                if f.noted:
+                    log.info("LATER   [%s] update %s: has a note", LABEL[side], f.name)
+                else:
+                    log.error("FAILED  [%s] %s %s: %s [%s %s] %s", LABEL[side], action.lower(),
+                              f.name, f.reason, getattr(exc, "domain", "") or type(exc).__name__,
+                              f.code, f.detail)
                 entry = getattr(exc, "partial_entry", p.entry)
             if p.entry:
                 pending.remove(p.entry)
@@ -849,10 +863,13 @@ def log_result(plan, failures):
     """The outcome in a few lines: how many were saved, and each reason for failing."""
     for side in SIDES:
         saved = sum(side in p.saved for p in plan.pairs)
-        failed = sum(f.side == side for f in failures)
-        if saved or failed:
-            log.info("RESULT  %s: %d saved, %d failed", LABEL[side], saved, failed)
-    for (reason, code), n in Counter((f.reason, f.code) for f in failures).most_common():
+        later = sum(f.side == side and f.noted for f in failures)
+        failed = sum(f.side == side for f in failures) - later
+        if saved or failed or later:
+            log.info("RESULT  %s: %d saved, %d failed, %d with notes left for the Contacts app",
+                     LABEL[side], saved, failed, later)
+    for (reason, code), n in Counter(
+            (f.reason, f.code) for f in failures if not f.noted).most_common():
         log.info("REASON  %d x %s [%s]", n, reason, code)
 
 
@@ -955,6 +972,7 @@ class AppleStore:
         self.C = C = Contacts
         self.store = C.CNContactStore.alloc().init()
         self.objects = {}
+        self.noted = set()  # ids of contacts known to have a note, which only the app looks up
         self.name_props = ("namePrefix", "givenName", "middleName", "familyName", "nameSuffix")
         self.scalar_props = {"nickname": "nickname", "organization": "organizationName",
                              "job_title": "jobTitle", "department": "departmentName"}
@@ -977,17 +995,21 @@ class AppleStore:
             C.CNContactSocialProfilesKey, C.CNContactInstantMessageAddressesKey,
             C.CNContactImageDataKey]
 
-    def ensure_access(self):
+    def access(self, ask=False):
+        """Whether Contacts can be read: "on", "off", or "ask" if macOS has not asked yet."""
         C = self.C
         status = C.CNContactStore.authorizationStatusForEntityType_(C.CNEntityTypeContacts)
-        if status == 0:
+        if status == 0 and ask:
             done = threading.Event()
             self.store.requestAccessForEntityType_completionHandler_(
                 C.CNEntityTypeContacts, lambda granted, err: done.set())
             done.wait(120)
             status = C.CNContactStore.authorizationStatusForEntityType_(C.CNEntityTypeContacts)
         # 4 is "limited": hidden contacts would look like deletions, so refuse it.
-        if status != C.CNAuthorizationStatusAuthorized:
+        return {0: "ask", C.CNAuthorizationStatusAuthorized: "on"}.get(status, "off")
+
+    def ensure_access(self):
+        if self.access(ask=True) != "on":
             raise SyncError("No full access to Contacts. Allow it in System Settings > Privacy & "
                             "Security > Contacts, then run this again.")
 
@@ -1139,6 +1161,8 @@ class AppleStore:
     def update(self, old, new, source_id=None):
         # The scan leaves photos out, and a photo can't be set on a card read without one.
         extras = new.extras != old.extras
+        if old.id in self.noted:
+            raise HasNote()
         m = (self._full_card(old.id) if extras else self.objects[old.id]).mutableCopy()
         self._fill(m, new, old)
         if extras:

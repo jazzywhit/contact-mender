@@ -4,6 +4,7 @@ macOS blocks other apps from saving a contact that has a note. The Contacts app 
 can be scripted. Values are changed in place and nothing is ever removed. The note is read
 before and after to check that it stayed the same. It is never written, logged or saved.
 """
+import ctypes
 import json
 import subprocess
 import time
@@ -90,6 +91,24 @@ function change(app, job) {
   return JSON.stringify({before: before, after: note()});
 }
 """
+# Which contacts have a note. The script returns ids only, never the notes. Any contact missing from
+# the full list is looked up by itself, for up to a minute.
+FIND = r"""
+function change(app, wanted) {
+  const ids = app.people.id(), notes = app.people.note();
+  if (ids.length !== notes.length) throw new Error('The contacts changed while they were read.');
+  const has = new Map(ids.map((id, i) => [id, Boolean(notes[i])]));
+  if (!wanted.some(id => has.has(id)))
+    throw new Error('The contacts were not found in the Contacts app.');
+  const start = Date.now();
+  let unknown = 0;
+  for (const id of wanted.filter(id => !has.has(id))) {
+    if (Date.now() - start > 60000) { unknown++; continue; }
+    try { has.set(id, Boolean(app.people.byId(id).note())); } catch (e) { unknown++; }
+  }
+  return JSON.stringify({noted: wanted.filter(id => has.get(id)), unknown: unknown});
+}
+"""
 RUN = r"""
 function run() {
   ObjC.import('Foundation');
@@ -123,8 +142,35 @@ def make_job(old, new):
     return job
 
 
+REFUSED, NOT_RUNNING = -1743, -600
+
+
+class _Target(ctypes.Structure):  # an AEDesc
+    _pack_ = 2
+    _fields_ = [("type", ctypes.c_uint32), ("data", ctypes.c_void_p)]
+
+
+def permission(ask):
+    """Apple's own check for controlling Contacts: 0 if allowed. With ask, macOS may ask."""
+    code = lambda text: int.from_bytes(text.encode(), "big")
+    lib = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    lib.AECreateDesc.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_long,
+                                 ctypes.POINTER(_Target)]
+    lib.AECreateDesc.restype = ctypes.c_int16
+    check = lib.AEDeterminePermissionToAutomateTarget
+    check.argtypes = [ctypes.POINTER(_Target), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_ubyte]
+    check.restype = ctypes.c_int32
+    target, name = _Target(), b"com.apple.AddressBook"
+    lib.AECreateDesc(code("bund"), name, len(name), ctypes.byref(target))
+    try:
+        return check(ctypes.byref(target), code("****"), code("****"), ask)
+    finally:
+        lib.AEDisposeDesc(ctypes.byref(target))
+
+
 class ContactsApp:
     settle = 3  # seconds for a change to show up in a scan
+    poll = 0.5  # seconds between checks while it opens
     warm_up = 6  # seconds the app may need to load contacts after it opens
 
     def __init__(self):
@@ -133,25 +179,56 @@ class ContactsApp:
     def update(self, old, new):
         """Make the change. Returns the contact's note: {"before": text, "after": text}."""
         job = make_job(old, new)
-        if self.opened:
-            return self.run(job)
-        # In the background, without bringing it to the front.
+        return self.when_loaded(lambda: self.run(job))
+
+    def access(self, ask=False):
+        """Whether we may control Contacts: "on", "off", or "ask" if macOS has not asked yet."""
+        code = permission(ask)
+        if code == NOT_RUNNING:  # macOS can only tell while the app is open
+            self.open()
+            for _ in range(20):
+                time.sleep(self.poll)
+                code = permission(ask)
+                if code != NOT_RUNNING:
+                    break
+            else:
+                raise SyncError("The Contacts app did not open. Open it yourself, then try again.")
+        return {0: "on", REFUSED: "off"}.get(code, "ask")
+
+    def open(self):
+        """Open the Contacts app in the background, without bringing it to the front."""
         subprocess.run(["/usr/bin/open", "-g", "-j", "-a", "Contacts"], check=False)
+
+    def with_notes(self, ids):
+        """(ids of the contacts that have a note, how many could not be looked up).
+
+        A contact with an empty note may look like one without a note.
+        """
+        if not ids:
+            return set(), 0
+        found = self.when_loaded(lambda: self.call(FIND, list(ids)))
+        return set(found["noted"]), found["unknown"]
+
+    def when_loaded(self, work):
+        """Do the work, opening the Contacts app first if this is the first time."""
+        if self.opened:
+            return work()
+        self.open()
         self.opened = True
         try:
-            return self.run(job)
+            return work()
         except ContactsAppError as exc:
             if "not found" not in str(exc):
                 raise
             time.sleep(self.warm_up)  # it may still be loading
-            return self.run(job)
+            return work()
 
-    def run(self, job):
+    def call(self, script, data):
         try:
             # The contact goes in on stdin, so it never shows in the list of processes.
             done = subprocess.run(
-                ["/usr/bin/osascript", "-l", "JavaScript", "-e", CHANGE + RUN],
-                input=json.dumps(job), capture_output=True, text=True, timeout=180)
+                ["/usr/bin/osascript", "-l", "JavaScript", "-e", script + RUN],
+                input=json.dumps(data), capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
             raise SyncError("The Contacts app did not answer. If macOS asked for permission to "
                             "control Contacts, allow it and try again.") from None
@@ -162,7 +239,10 @@ class ContactsApp:
         if done.returncode:
             text = error.split("Error: ")[-1].rsplit(" (-", 1)[0]
             raise ContactsAppError(text or "The Contacts app did not make the change.")
-        note = json.loads(done.stdout)
+        return json.loads(done.stdout)
+
+    def run(self, job):
+        note = self.call(CHANGE, job)
         if note["before"] != note["after"]:
             raise NoteChanged(note)
         return note

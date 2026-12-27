@@ -13,7 +13,7 @@ from contact_mender import STANDARDIZE, SyncError, TWO_WAY
 from contact_mender_app import mac
 from contact_mender_app.demo import DemoContactsApp, DemoStore
 from contact_mender_app.session import (
-    ScanOutdated, Session, apply_label, confirm_label, failure_rows, ignored_rows, rows, totals, work_sentence)
+    ScanOutdated, Session, apply_label, confirm_label, duration, failure_rows, ignored_rows, rows, totals, work_sentence)
 
 TITLES = {
     "to-google": "Copy iCloud into Google",
@@ -34,7 +34,8 @@ NUMBER_TABS = {"numbers": "Phone Numbers", "review": "Foreign Numbers",
                "skipped": "Check Numbers"}
 WINDOW_TITLES = {  # short, and never the app's name: see DESIGN.md
     "welcome": "Welcome", "working": "Working", "accounts": "Accounts", "overview": "Overview",
-    "ignored": "Ignored", "results": "Results", "fix": "Fix Contacts",
+    "ignored": "Ignored", "results": "Results", "fix": "Contacts with Notes",
+    "setup": "Permissions",
     "to-google": "Copy to Google", "to-icloud": "Copy to iCloud", TWO_WAY: "Two-Way Sync",
     STANDARDIZE: "Phone Numbers"}
 CHANGE_TABS = ("add", "update", "delete", "numbers")  # rows that can be left out
@@ -160,7 +161,9 @@ class ContactMender(toga.App):
         self.tables = {}
         self.busy = False
         self.asking = False  # a dialog is open
-        self.step = "welcome"
+        self.checking = False  # permissions are being looked up
+        self.access = {}
+        self.step = "setup"
         self.results = None
         # Someone has checked a contact that the Contacts app fixed, so use it for the rest.
         self.trusted = (not self.demo and engine.CONTACTS_APP_PATH.exists()
@@ -170,8 +173,16 @@ class ContactMender(toga.App):
         if self.demo:
             mac.set_subtitle(self.main_window, "Demo with made-up contacts")
         self.on_exit = self.may_exit
-        self.show_welcome()
+        self.main_window.on_gain_focus = self.recheck
+        self.go("setup", centered(quiet("Checking permissions\u2026")))
         self.main_window.show()
+
+    async def on_running(self, **kwargs):
+        try:
+            if await self.permitted():
+                self.show_welcome()
+        except Exception as exc:
+            await self.fail(exc)
 
     # ---- the menu bar: every action, always listed, dimmed when it can't be used
 
@@ -193,7 +204,7 @@ class ContactMender(toga.App):
                                           order=2, tooltip="Asks you to confirm, and backs up first")
         self.ignored_command = toga.Command(self.show_ignored, "Show Ignored Contacts",
                                             group=contacts, section=3, order=0)
-        self.fix_command = toga.Command(self.show_blocked, "Fix Blocked Contacts\u2026",
+        self.fix_command = toga.Command(self.show_blocked, "Change Contacts with Notes\u2026",
                                         group=contacts, section=3, order=1)
         self.log_command = toga.Command(self.show_log, "Show Log in Finder",
                                         group=toga.Group.HELP)
@@ -251,12 +262,12 @@ class ContactMender(toga.App):
         mac.tidy_toolbar(self.main_window, self.back_command)
         mac.toolbar_text(self.scan_command, "Scan Again" if self.facts else "Scan Contacts")
 
-    def show_working(self, text, stop=False):
+    def show_working(self, text, stop=False, about=()):
         self.busy = True
         self.working_text = quiet(text, margin_top=12)
         self.progress = toga.ProgressBar(max=None, width=280)
         extra = [toga.Button("Stop", on_press=self.stop, width=100, margin_top=20)] if stop else []
-        self.go("working", centered(self.progress, self.working_text, *extra))
+        self.go("working", centered(*about, self.progress, self.working_text, *extra))
         self.progress.start()
 
     def show_start(self):
@@ -280,6 +291,87 @@ class ContactMender(toga.App):
 
     async def back(self, command, **kwargs):
         self.show_start()
+
+    # ---- permissions: both are needed before anything else
+
+    async def permitted(self, ask=False):
+        """True if both permissions are on. If not, shows how to turn them on."""
+        if self.checking:
+            return False
+        self.checking = True
+        try:
+            if self.session is None:
+                self.session = self.make_session()
+            self.access = await in_thread(self.session.access, ask)
+        finally:
+            self.checking = False
+        if all(state == "on" for state in self.access.values()):
+            return True
+        self.busy = False
+        self.show_setup()
+        return False
+
+    def show_setup(self):
+        """What each permission is for, and the next step for the ones that are missing."""
+        states = {"on": "\u2713 On", "ask": "Not allowed yet", "off": "Turned off"}
+        items = []
+        for key, name, why, pane in (
+                ("contacts", "Contacts",
+                 "To read both accounts and make most changes quickly.", "Privacy_Contacts"),
+                ("control", "Control of the Contacts app",
+                 "To change contacts with notes, which only that app can do.",
+                 "Privacy_Automation")):
+            state = self.access[key]
+            line = row(column(toga.Label(name, font_weight=BOLD), quiet(why, margin_top=3), flex=1),
+                       toga.Label(states[state]), align_items=CENTER, gap=12, margin_top=18)
+            if state == "off":
+                line.add(toga.Button("Open Settings", on_press=self.settings_opener(pane)))
+            items.append(line)
+        # macOS lists the program that started this one, which is the terminal during development.
+        listed = "your terminal app" if "TERM_PROGRAM" in os.environ else "Contact Mender"
+        steps = []
+        if self.access["contacts"] == "off":
+            steps.append(f"In Settings, turn on {listed} in the Contacts list, with full access.")
+        if self.access["control"] == "off":
+            steps.append(f"In Settings, find {listed} in the Automation list and turn on Contacts "
+                         "under it.")
+        if steps:
+            steps.append("Then come back here. If macOS offers to quit and reopen, accept.")
+        if "ask" in self.access.values():
+            steps.append("macOS will ask you to confirm. Choose Allow.")
+            button = toga.Button("Continue", on_press=self.allow)
+        else:
+            button = toga.Button("Check Again", on_press=self.recheck)
+        self.go("setup", card(
+            "Let Contact Mender use your contacts",
+            paragraph("Two permissions are needed. Your contacts stay on this Mac, and nothing "
+                      "changes until you review it and apply.", margin_top=12),
+            *items, *[paragraph(text, margin_top=18 if n == 0 else 6)
+                      for n, text in enumerate(steps)],
+            buttons=[mac.primary(button)]))
+
+    def settings_opener(self, pane):
+        def show(widget, **kwargs):
+            mac.open_settings(pane)
+        return show
+
+    async def allow(self, widget, **kwargs):
+        widget.enabled = False
+        await self.setup_step(ask=True)
+
+    async def recheck(self, widget=None, **kwargs):
+        """Look again, also when the window comes back to the front from Settings."""
+        if self.step == "setup" and self.access and not self.checking:
+            await self.setup_step()
+
+    async def setup_step(self, ask=False):
+        try:
+            if await self.permitted(ask):
+                self.show_start()
+        except Exception as exc:
+            engine.log.error("%s", exc)
+            self.show_setup()
+            await self.ask(toga.ErrorDialog("Contact Mender", str(exc)))
 
     # ---- step 1: welcome and scan
 
@@ -306,13 +398,17 @@ class ContactMender(toga.App):
         if await self.read_contacts():
             self.show_overview()
 
-    async def read_contacts(self):
-        """Scan both accounts. Returns True, or shows what is in the way."""
-        self.show_working("Reading your contacts\u2026")
+    async def read_contacts(self, notes=True):
+        """Scan both accounts. Returns True, or shows what is in the way.
+
+        notes=False skips looking up notes and permissions, for a check right after a change.
+        """
+        self.show_working("Reading your contacts, and finding the ones with notes\u2026" if notes
+                          else "Checking the result\u2026")
         self.facts = None  # an old summary must not outlive a failed scan
         try:
-            if self.session is None:
-                self.session = self.make_session()
+            if notes and not await self.permitted():
+                return False
             if not self.session.containers and not await in_thread(self.session.find_accounts):
                 choices = await in_thread(self.session.account_choices)
                 if len(choices) < 2:
@@ -321,7 +417,7 @@ class ContactMender(toga.App):
                 self.busy = False
                 self.show_accounts(choices)
                 return False
-            facts = await in_thread(self.session.scan)
+            facts = await in_thread(self.session.scan, notes)
             self.offers = await in_thread(self.session.offers)
         except Exception as exc:
             await self.fail(exc)
@@ -389,11 +485,18 @@ class ContactMender(toga.App):
             ready = True
         else:
             detail, ready = work_sentence(offer), True
+        slow = self.session.slow_offers.get(task) if ready else 0
+        if slow:
+            detail += f" {self.notes_sentence(slow)}"
         out = row(column(toga.Label(TITLES[task], font_weight=BOLD), quiet(detail, margin_top=3),
                          flex=1), align_items=CENTER)
         if ready:
             out.add(toga.Button("Review\u2026", on_press=self.reviewer(task), width=100))
         return out
+
+    def notes_sentence(self, count):
+        return (f"{count:,} {'has a note' if count == 1 else 'have notes'}, which takes "
+                f"{duration(count)}.")
 
     async def show_ignored(self, widget, **kwargs):
         self.go("ignored", column(
@@ -470,6 +573,9 @@ class ContactMender(toga.App):
         left_out = sum(p.skip for p in self.plan.pairs)
         self.total.text = (work_sentence(parts) or "Nothing will be changed.") + (
             f" Left out: {left_out:,}." if left_out else "")
+        slow = self.session.slow(self.plan)
+        if slow:
+            self.total.text += f" {self.notes_sentence(slow)}"
         self.refresh_commands()
         deletes = any(action.startswith("delete") for _, action, _ in parts)
         mac.toolbar_text(self.apply_command, apply_label(parts), prominent=not deletes)
@@ -501,12 +607,13 @@ class ContactMender(toga.App):
         deletes = sum(n for n, action, _ in parts if action.startswith("delete"))
         warning = (f"\n\nThis deletes {deletes:,} contacts, more than usual. Check the Delete tab."
                    if deletes > engine.DEFAULT_MAX_DELETES else "")
-        contacts_app = ("\n\nIf macOS blocks a change, the Contacts app makes it instead. That can "
-                        "take several minutes." if self.trusted else "")
+        slow = self.session.slow(plan)
+        notes = ("\n\nThe quick changes come first. " + self.notes_sentence(slow) +
+                 " You can stop at any time." if slow else "")
         if not await self.ask(mac.name_buttons(toga.ConfirmDialog(
                 "Change your contacts?",
                 f"{work_sentence(parts)}{warning}\n\nBoth accounts are backed up first, without notes. "
-                f"There is no undo button.{contacts_app}"), confirm_label(parts), bool(deletes))):
+                f"There is no undo button.{notes}"), confirm_label(parts), bool(deletes))):
             return
         self.show_working("Backing up, then applying\u2026")
         lock, problem = None, None
@@ -527,7 +634,7 @@ class ContactMender(toga.App):
         finally:
             if lock is not None:
                 os.close(lock)
-        if await self.read_contacts():  # if not, it said why, and the results still show
+        if await self.read_contacts(notes=False):  # if not, it said why, and the results still show
             failures += await self.lost_changes(plan, failures)
         self.busy = False
         self.results = task, plan, failures
@@ -547,7 +654,7 @@ class ContactMender(toga.App):
         done = toga.Button("Done", on_press=self.back, width=100)
         buttons = [done]
         if blocked:
-            buttons.append(toga.Button("Fix Blocked Contacts\u2026", on_press=self.show_blocked))
+            buttons.append(toga.Button("Change Contacts with Notes\u2026", on_press=self.show_blocked))
         mac.primary(buttons[-1])
         follow_up = []
         if self.facts and task != STANDARDIZE and self.offers.get(STANDARDIZE):
@@ -569,7 +676,20 @@ class ContactMender(toga.App):
                              margin_top=6), flex=1), *buttons, gap=8, align_items=CENTER),
             column(self.failed_table, flex=1, margin_top=16), *follow_up, flex=1, margin=24))
 
-    # ---- step 6: fix what macOS blocked. Explain, try one, check it, then do the rest.
+    # ---- step 6: contacts with notes, which only the Contacts app can change. The first time,
+    # try one and check it, then do the rest.
+
+    def groups(self, failures):
+        """Why these changes were not made the quick way."""
+        noted = sum(f.noted for f in failures)
+        other = len(failures) - noted
+        out = []
+        if noted:
+            out.append(f"{noted:,} {'has a note' if noted == 1 else 'have notes'}.")
+        if other:
+            out.append(f"{other:,} couldn't be saved the quick way, probably because of an empty "
+                       "note.")
+        return "\n".join(out)
 
     def show_blocked(self, widget=None, **kwargs):
         if self.trusted:
@@ -578,16 +698,16 @@ class ContactMender(toga.App):
         blocked = self.blocked()
         saved = sum(len(p.saved) for p in self.results[1].pairs)
         self.go("fix", card(
-            f"{self.count(blocked)} couldn't be changed",
-            paragraph("macOS blocked these changes. That usually happens when a contact has a note, "
-                      "even an empty one that you can't see. Nothing is wrong with these contacts, "
-                      "and nothing in them was changed.", margin_top=12),
-            quiet(f"{self.where(blocked)}. {saved:,} other change{'' if saved == 1 else 's'} saved.",
+            f"{self.count(blocked)} will take longer",
+            paragraph("macOS only lets Apple's Contacts app change a contact that has a note. "
+                      "Contact Mender can ask it to make each of these changes, one at a time. That "
+                      f"takes {duration(len(blocked))}.", margin_top=12),
+            quiet(self.groups(blocked), margin_top=12),
+            quiet(f"{self.where(blocked)}. {saved:,} quick change{'' if saved == 1 else 's'} saved.",
                   margin_top=8),
-            toga.Label("There is another way", font_weight=BOLD, margin_top=24),
-            paragraph("Apple's own Contacts app is allowed to change them, and it can make the same "
-                      "changes for you. Start with one contact. Nothing else changes until you have "
-                      "checked it.", margin_top=6),
+            toga.Label("Start with one", font_weight=BOLD, margin_top=24),
+            paragraph("You will see its note from before and after. Nothing else changes until you "
+                      "have checked it. This is only needed the first time.", margin_top=6),
             others=[toga.Button("Show List", on_press=self.show_results)],
             buttons=[toga.Button("Not Now", on_press=self.back),
                      mac.primary(toga.Button("Try One Contact\u2026", on_press=self.show_try))]))
@@ -611,8 +731,7 @@ class ContactMender(toga.App):
             paragraph("Pick someone you know, ideally with a note you would recognize. Only this "
                       "contact will change.", margin_top=12),
             row(self.pick, margin_top=16), self.try_text,
-            quiet("Next, you will see the contact's note from before and after, so you can compare.\n"
-                  "macOS may ask to let this app control Contacts. Allow it to continue.",
+            quiet("Next, you will see the contact's note from before and after, so you can compare.",
                   margin_top=14),
             buttons=[toga.Button("Go Back", on_press=self.show_blocked),
                      mac.primary(toga.Button("Change This Contact", on_press=self.try_one))]))
@@ -710,17 +829,17 @@ class ContactMender(toga.App):
     def show_rest(self):
         blocked = self.blocked()
         self.go("fix", card(
-            f"{self.count(blocked)} left to fix",
-            paragraph("The Contacts app will make the same kind of change to each one. Every note is "
-                      "compared before and after, and everything stops if one is different.",
-                      margin_top=12),
+            f"{self.count(blocked)} left to change",
+            quiet(self.groups(blocked), margin_top=12),
             quiet(f"{self.where(blocked)}.", margin_top=8),
-            paragraph("This can take several minutes. You can stop at any time, and contacts that are "
-                      "already fixed stay fixed. There is no undo button, but the backup from before "
-                      "this run is kept.", margin_top=14),
+            paragraph("The Contacts app changes them one at a time, which takes "
+                      f"{duration(len(blocked))}. Every note is compared before and after, and "
+                      "everything stops if one is different.", margin_top=14),
+            paragraph("You can stop at any time, and finished contacts stay changed. There is no undo "
+                      "button, but the backup from before this run is kept.", margin_top=10),
             others=[toga.Button("Show List", on_press=self.show_results)],
             buttons=[toga.Button("Not Now", on_press=self.back),
-                     mac.primary(toga.Button(f"Fix {self.count(blocked).title()}",
+                     mac.primary(toga.Button(f"Change {self.count(blocked).title()}",
                                              on_press=self.fix_rest))]))
 
     async def fix_rest(self, widget, **kwargs):
@@ -747,7 +866,7 @@ class ContactMender(toga.App):
         finally:
             if lock is not None:
                 os.close(lock)
-        if sum(len(p.saved) for p in plan.pairs) > before and await self.read_contacts():
+        if sum(len(p.saved) for p in plan.pairs) > before and await self.read_contacts(notes=False):
             lost = await self.lost_changes(plan, failures)
             failures += lost
         self.busy = False
@@ -755,7 +874,12 @@ class ContactMender(toga.App):
 
     async def use_contacts_app(self, plan, task, todo, failures):
         """Returns what stopped it, if anything did. Fixed changes leave the failures list."""
-        self.show_working("Asking the Contacts app\u2026", stop=len(todo) > 1)
+        about = []
+        if len(todo) > 1:
+            about = [heading("Now the contacts with notes"),
+                     quiet(f"{self.groups(todo)}\nThe Contacts app changes them one at a time, which "
+                           f"takes {duration(len(todo))}.", margin_top=8, margin_bottom=24)]
+        self.show_working("Asking the Contacts app\u2026", stop=len(todo) > 1, about=about)
         try:
             await in_thread(self.session.fix_blocked, plan, task, todo, failures,
                             self.report("Changing in Contacts", every=1))
@@ -770,7 +894,7 @@ class ContactMender(toga.App):
             if wait:
                 self.busy = True
                 await asyncio.sleep(self.session.contacts_app.settle)
-                if not await self.read_contacts():
+                if not await self.read_contacts(notes=False):
                     return []
             lost = [f for f in self.session.check(plan) if (f.card_id, f.side) not in known]
             if not lost:

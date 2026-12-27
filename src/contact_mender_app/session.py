@@ -51,6 +51,7 @@ class Session:
         self._config = config
         self.contacts_app = contacts_app or ContactsApp()
         self.note = None   # the last fixed contact's note, before and after
+        self.slow_offers = {}  # {task: how many of its updates are to contacts with notes}
         self.stop = False  # set from the window to end a long run early
         self.accounts = []      # (id, name, type) of every account found
         self.containers = None
@@ -85,8 +86,20 @@ class Session:
     def _load(self):
         return [self.store.load(self.containers[s], extras=True) for s in SIDES]
 
-    def scan(self):
+    def access(self, ask=False):
+        """The two permissions: {"contacts": state, "control": state}. See the access methods."""
+        out = {}
+        for name, thing in (("contacts", self.store), ("control", self.contacts_app)):
+            out[name] = thing.access()
+            if ask and out[name] == "ask":
+                out[name] = thing.access(ask=True)
+        return out
+
+    def scan(self, notes=True):
+        """Read both accounts. notes=False keeps what is known about notes, which is quicker."""
         self.cards = self._load()
+        if notes:
+            self.store.noted = self.find_notes([c.id for side in self.cards for c in side])
         plan = engine.build_plan(*self.cards, {})
         self.ignored = plan.ignored
         squashed = engine.find_squashed([c for side in self.cards for c in side])
@@ -118,7 +131,8 @@ class Session:
         out = {}
         for task in TASKS:
             try:
-                out[task] = totals(self.plan(task, "icloud" if task == "to-icloud" else "google"))
+                plan = self.plan(task, "icloud" if task == "to-icloud" else "google")
+                out[task], self.slow_offers[task] = totals(plan), self.slow(plan)
             except SyncError as exc:
                 out[task] = str(exc)
         return out
@@ -145,6 +159,24 @@ class Session:
     def check(self, plan):
         """After a fresh scan: a Failure for each saved change that is no longer there."""
         return engine.not_kept(plan, *self.cards)
+
+    def find_notes(self, ids):
+        """Ids of the contacts that have a note. Without this, nothing should be changed."""
+        try:
+            found, unknown = self.contacts_app.with_notes(ids)
+        except SyncError:
+            raise
+        except Exception as exc:
+            raise SyncError("The Contacts app could not say which contacts have notes, so the scan "
+                            f"stopped. Nothing was changed. Try again.\n\n{exc}") from exc
+        engine.log.info("NOTES   %d of %d contacts have one, %d could not be looked up",
+                        len(found), len(ids), unknown)
+        return found
+
+    def slow(self, plan):
+        """How many updates are to contacts with notes, which take longer."""
+        return sum(1 for p in plan.pairs if not p.skip for s in SIDES
+                   if p.old[s] and p.writes(s) and p.old[s].id in self.store.noted)
 
     def _write_other_side(self, fixed, failures):
         """A blocked change also holds back the same contact in the other account. Make it now."""
@@ -178,7 +210,8 @@ class Session:
 
     def fix_blocked(self, plan, task, todo, failures, progress=lambda done, total: None):
         """Make blocked changes through the Contacts app. Fixed ones leave the failures list."""
-        engine.log.info("START   Contacts app | %d blocked change(s)", len(todo))
+        engine.log.info("START   Contacts app | %d with notes, %d refused by macOS",
+                        sum(f.noted for f in todo), sum(not f.noted for f in todo))
         fixed = in_a_row = 0
         self.stop, self.note = False, None
         try:
@@ -297,10 +330,16 @@ def confirm_label(parts):
     return "Apply Changes" if "," in label else label
 
 
+def duration(count):
+    """About how long the Contacts app needs. It took just under 2 seconds each in a real run."""
+    minutes = max(1, round(count * 2 / 60))
+    return f"about {minutes} minute{'' if minutes == 1 else 's'}"
+
+
 def failure_rows(failures):
     """Table rows for the changes that did not work."""
     return [{"name": f.name, "account": LABEL[f.side], "action": f.action, "failure": f,
-             "reason": f"{f.reason} (error {f.code})" if f.code else f.reason}
+             "reason": f"{f.reason} (error {f.code})" if f.code and not f.noted else f.reason}
             for f in failures]
 
 

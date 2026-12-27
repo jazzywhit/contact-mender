@@ -115,3 +115,10 @@ def keep_size(window, change):
 def reveal(path):
     """Select a file in Finder."""
     ObjCClass("NSWorkspace").sharedWorkspace.selectFile(str(path), inFileViewerRootedAtPath="")
+
+
+def open_settings(pane):
+    """Open a list in System Settings > Privacy & Security."""
+    url = ObjCClass("NSURL").URLWithString(
+        f"x-apple.systempreferences:com.apple.preference.security?{pane}")
+    ObjCClass("NSWorkspace").sharedWorkspace.openURL(url)

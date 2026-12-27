@@ -17,7 +17,7 @@ requires = ["pyobjc-framework-Contacts", "phonenumbers"]
 requires = ["toga-cocoa~=0.6.0"]
 universal_build = false
 info."NSContactsUsageDescription" = "Contact Mender reads your iCloud and Google contacts, and changes them only when you press Apply."
-info."NSAppleEventsUsageDescription" = "Contact Mender can ask the Contacts app to change contacts that macOS blocks other apps from saving, usually because they have a note."
+info."NSAppleEventsUsageDescription" = "Contact Mender can ask the Contacts app to change contacts that have a note, because macOS doesn't let other apps do that."
 entitlement."com.apple.security.automation.apple-events" = true
 entitlement."com.apple.security.personal-information.addressbook" = true
 

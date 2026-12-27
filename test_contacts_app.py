@@ -251,3 +251,99 @@ def test_a_long_run_can_be_stopped(s):
         s.stop = True
     assert s.fix_blocked(plan, "standardize", list(failures), failures, progress) == 1
     assert len(failures) == 1 and failures[0].blocked  # still there to continue with
+
+
+def find(app, wanted):
+    js = ca.FIND + app + f"change(app, {json.dumps(wanted)});"
+    return subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", js],
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_finds_which_contacts_have_a_note_and_returns_only_ids():
+    app = """const people = {id: () => ['a', 'b', 'c', 'd'],
+                            note: () => ['Private words', null, '', 'x'],
+                            byId: id => ({note: () => {
+                                if (id === 'gone') throw new Error('none');
+                                return id === 'linked' ? 'More words' : ''; }})};
+             const app = {people: people};"""
+    out = find(app, ["a", "b", "c", "linked", "plain", "gone"])
+    assert json.loads(out.stdout) == {"noted": ["a", "linked"], "unknown": 1}, out.stderr
+    assert "not found" in find(app, ["zz"]).stderr  # still loading: tried again later
+
+
+def test_contacts_with_notes_wait_for_the_contacts_app(s):
+    assert s.store.noted == {"i8"}  # known from the scan
+    plan = s.plan("standardize")
+    s.offers()
+    assert s.slow(plan) == 1 == s.slow_offers["standardize"]
+    failures = s.apply(plan, "standardize")
+    known, refused = sorted(failures, key=lambda f: not f.noted)
+    assert known.card_id == "i8" and known.noted and "Has a note" in known.reason
+    assert refused.card_id == "g8" and not refused.noted and "even an empty one" in refused.reason
+    assert known.blocked and refused.blocked  # both go to the Contacts app
+    s.fix_blocked(plan, "standardize", list(failures), failures)
+    s.scan(notes=False)
+    assert not failures and s.check(plan) == [] and s.store.noted == {"i8"}
+
+
+def test_nothing_goes_on_without_knowing_the_notes(s):
+    def broken(ids):
+        raise ca.ContactsAppError("odd")
+    s.contacts_app.with_notes = broken
+    with pytest.raises(SyncError, match="Nothing was changed"):
+        s.scan()
+
+
+def test_left_out_contacts_are_not_counted_as_slow(s):
+    plan = s.plan("standardize")
+    for p in plan.pairs:
+        p.skip = True
+    assert s.slow(plan) == 0
+
+
+def test_a_contact_with_a_note_is_never_saved_the_quick_way():
+    import contact_mender as engine
+    store = engine.AppleStore()
+    store._save = lambda req: pytest.fail("tried to save")
+    store.noted = {"c1"}
+    old = Contact(id="c1", name=("", "Ann", "", "Lee", ""))
+    with pytest.raises(engine.HasNote):
+        store.update(old, replace(old, organization="Acme"))
+
+
+@pytest.mark.parametrize("codes, state", [
+    ([0], "on"), ([-1743], "off"), ([-1744], "ask"), ([-600, -600, 0], "on")])
+def test_permission_to_control_contacts(monkeypatch, codes, state):
+    app, opened, left = ca.ContactsApp(), [], list(codes)
+    app.poll = 0
+    app.open = lambda: opened.append(1)
+    monkeypatch.setattr(ca, "permission", lambda ask: left.pop(0))
+    assert app.access() == state and len(opened) == (len(codes) > 1)
+
+
+def test_contacts_that_never_opens_is_reported(monkeypatch):
+    app = ca.ContactsApp()
+    app.poll, app.open = 0, lambda: None
+    monkeypatch.setattr(ca, "permission", lambda ask: ca.NOT_RUNNING)
+    with pytest.raises(SyncError, match="did not open"):
+        app.access()
+
+
+def test_only_missing_permissions_are_asked_for(s):
+    asked = []
+
+    def access(name, state):
+        def check(ask=False):
+            if ask:
+                asked.append(name)
+                return "on"
+            return state
+        return check
+    s.store.access, s.contacts_app.access = access("contacts", "off"), access("control", "ask")
+    assert s.access() == {"contacts": "off", "control": "ask"} and not asked
+    assert s.access(ask=True) == {"contacts": "off", "control": "on"} and asked == ["control"]
+
+
+def test_duration():
+    from contact_mender_app.session import duration
+    assert duration(3) == "about 1 minute" and duration(415) == "about 14 minutes"
