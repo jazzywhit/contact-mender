@@ -1,0 +1,1 @@
+"""Contact Mender desktop app."""

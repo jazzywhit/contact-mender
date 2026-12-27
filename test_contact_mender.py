@@ -40,7 +40,7 @@ class FakeStore:
         if c.display in self.fail_on:
             raise RuntimeError("simulated failure")
 
-    def update(self, old, new):
+    def update(self, old, new, source_id=None):
         self._check(new)
         box = next(b for b in self.data if old.id in self.data[b])
         self.data[box][old.id] = self._stored(self.on_write(new), old.id)
@@ -62,9 +62,13 @@ class World:
         self.s = FakeStore()
         self.state = {}
 
-    def plan(self):
+    def plan(self, task=sc.TWO_WAY):
         return build_plan(list(self.s.data["I"].values()), list(self.s.data["G"].values()),
-                          self.state)
+                          self.state, task == sc.STANDARDIZE, direction=task)
+
+    def standardize(self):
+        return sc.apply_standardize(self.plan(sc.STANDARDIZE), self.s, CONTAINERS, self.state,
+                                    self._save)
 
     def sync(self):
         plan = self.plan()
@@ -79,8 +83,10 @@ class World:
             e["wrote"] = {k: 0 for k in e["wrote"]}
 
     def settled(self):
-        """Run until past the settling period, checking that nothing else changes."""
+        """Sync, standardize, and check that nothing else changes after settling."""
         self.sync()
+        self.standardize()
+        assert not self.plan(sc.STANDARDIZE).has_changes
         self.expire()
         self.sync()
         assert not self.plan().has_changes
@@ -136,11 +142,11 @@ def test_normalize_eleven_digit_is_opt_in():
     ("442071838750", ["+442071838750"]),      # London; 442-071 cannot be a US number
     ("61755501001", ["61755501001"]),         # US + extension, or Australian landline
     ("999999999999", ["999999999999"]),
-    ("+44 7400 123456", ["+44 7400 123456"]),
+    ("+44 7400 123456", ["+447400123456"]),
     ("6175550100307", ["6175550100307"]),
     ("6175550100,,123#", ["6175550100,,123#"]),
     ("1-800-FLOWERS", ["1-800-FLOWERS"]),
-    ("+1 617 555 0100", ["+1 617 555 0100"]),
+    ("+1 617 555 0100", ["+16175550100"]),
     ("1 617 555 0100", ["1 617 555 0100"]),
 ])
 def test_clean_phone(raw, want):
@@ -162,12 +168,52 @@ def test_squashed_extension_is_repaired(w, readable, squashed, want):
 def test_foreign_number_is_reported(w):
     w.s.seed("I", "Ann", "Lee", ["447400123456"])
     lines = []
-    sc.report(w.plan(), lines.append, dry_run=True)
+    sc.report(w.plan(sc.STANDARDIZE), lines.append, dry_run=True)
     assert any(l.startswith("REVIEW") and "(GB) -> +447400123456" in l for l in lines)
     assert any("Foreign numbers to give + in iCloud" in l and l.endswith(" 1") for l in lines)
     assert not any(l.startswith("SKIP") for l in lines)
     w.settled()
     assert w.phones("I") == w.phones("G") == ["+447400123456"]
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("+34 612 345 678", "+34612345678"), ("0034 612 345 678", "+34612345678"),
+    ("011 44 7400 123456", "+447400123456"), ("+44 (0)20 7946 0958", "+442079460958"),
+    ("+44 20 7946 0958 ext 5", "+442079460958"), ("+39 06 6982 0000", "+390669820000"),
+    ("+16175550100", "+16175550100"),
+    # Not valid, or it would lose its meaning: left exactly as written.
+    ("+1 999", "+1 999"), ("+44 20 7946 0958,,123#", "+44 20 7946 0958,,123#"),
+    ("+1 800 FLOWERS", "+1 800 FLOWERS"), ("911", "911"),
+])
+def test_everything_is_standardized_by_the_phone_library(raw, want):
+    assert sc.clean_phone(raw, True) == [want]
+    assert sc.clean_phone(want, True) == [want]
+
+
+def test_reformatting_is_stable_and_invalid_numbers_are_listed(w):
+    w.s.seed("I", "Ann", "Lee", ["+34 612 345 678", "+1 999 555 0100"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["+34612345678"], ["ann@x.com"])
+    assert w.plan(sc.STANDARDIZE).invalid == [("Ann Lee", "+1 999 555 0100")]
+    w.settled()
+    assert w.phones("I") == ["+1 999 555 0100", "+34612345678"]
+
+
+def test_squashed_number_is_recognized_from_the_matching_card(w):
+    """Even when the readable version is long gone."""
+    w.s.seed("I", "Ann", "Lee", ["+16175550100", "+16175550199"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100307", "61755501006175550199", "447400123456"],
+             ["ann@x.com"])
+    assert not w.plan(sc.STANDARDIZE).no_code
+    w.settled()
+    assert w.phones("I") == w.phones("G") == ["+16175550100", "+16175550199", "+447400123456"]
+
+
+def test_unknown_second_number_is_not_dropped(w):
+    w.s.seed("I", "Ann", "Lee", ["+16175550100"], ["ann@x.com"])
+    w.s.seed("G", "Ann", "Lee", ["61755501006175550199"], ["ann@x.com"])
+    assert w.plan(sc.STANDARDIZE).no_code
+    w.settled()
+    assert "61755501006175550199" in w.phones("I")
 
 
 def test_stripped_number_already_on_card_is_not_repeated(w):
@@ -206,7 +252,7 @@ def test_first_sync_mirrors_and_normalizes(w):
     w.s.seed("G", "Bob", "Ray", ["+34 612345678"], ["bob@x.com"])
     w.settled()
     assert w.names("I") == w.names("G") == ["Ann Lee", "Bob Ray"]
-    assert w.phones("I") == w.phones("G") == ["+16175550118", "+34 612345678"]
+    assert w.phones("I") == w.phones("G") == ["+16175550118", "+34612345678"]
 
 
 def test_differently_formatted_numbers_match(w):
@@ -317,7 +363,7 @@ def test_failed_write_is_retried_not_deleted(w):
     w.s.seed("I", "Bob", "Ray", ["6175550119"])
     w.s.fail_on = {"Ann Lee"}
     _, failures = w.sync()
-    assert failures == 1 and w.names("G") == ["Bob Ray"]
+    assert len(failures) == 1 and w.names("G") == ["Bob Ray"]
     w.s.fail_on = set()
     w.settled()
     assert w.names("I") == w.names("G") == ["Ann Lee", "Bob Ray"]
@@ -336,6 +382,7 @@ def test_planning_does_not_write(w):
     before = json.dumps(w.s.data, default=lambda c: c.__dict__)
     lines = []
     sc.report(w.plan(), lines.append)
+    sc.report(w.plan(sc.STANDARDIZE), lines.append)
     assert json.dumps(w.s.data, default=lambda c: c.__dict__) == before
     assert any(l.startswith("ADD") for l in lines) and any("+16175550118" in l for l in lines)
 
@@ -371,7 +418,7 @@ class RunStore(FakeStore):
     backups = 0
     ensure_access = lambda self: None
     containers = lambda self: [("I", "iCloud", 3), ("G", "Google", 3), ("L", "On My Mac", 1)]
-    load = lambda self, cid: list(self.data[cid].values())
+    load = lambda self, cid, extras=False: list(self.data[cid].values())
 
     def backup(self, containers):
         self.backups += 1
@@ -454,11 +501,73 @@ def test_scheduled_run_never_asks(paths, monkeypatch):
     assert {c.organization for b in "IG" for c in s.data[b].values()} == {"C"}
 
 
+def snapshot(s, box):
+    return json.dumps(s.data[box], default=lambda c: c.__dict__, sort_keys=True)
+
+
+@pytest.mark.parametrize("direction,src,dst", [("to-google", "I", "G"), ("to-icloud", "G", "I")])
+def test_one_way_only_writes_to_the_target(paths, direction, src, dst):
+    s = RunStore()
+    s.seed(src, "Ann", "Lee", ["617-555-0100"], ["ann@x.com"], organization="Src Co",
+           extras={"postalAddresses": ("1 main st",), "imageData": ("photo",)})
+    s.seed(dst, "Ann", "Lee", ["6175550100"], organization="Dst Co",
+           extras={"postalAddresses": ("2 side st",), "birthday": ("1980/1/2",)})
+    s.seed(src, "Bob", "Ray", ["617-555-0101"])
+    s.seed(dst, "Cat", "Poe", ["617-555-0102 x5"])
+    before = snapshot(s, src)
+    argv = ["--direction", direction, "--prefer", {"I": "icloud", "G": "google"}[dst]]
+    go(s, *argv)
+    assert snapshot(s, src) == before and not s.backups
+    go(s, "--apply", *argv)
+    assert snapshot(s, src) == before  # the old account is never touched
+    assert s.backups == 1 and not sc.STATE_PATH.exists()
+    out = {c.display: c for c in s.data[dst].values()}
+    assert set(out) == {"Ann Lee", "Bob Ray", "Cat Poe"}
+    ann = out["Ann Lee"]
+    assert ann.organization == "Dst Co" and ann.emails[0].value == "ann@x.com"
+    assert ann.extras == {"postalAddresses": ("2 side st", "1 main st"),
+                          "imageData": ("photo",), "birthday": ("1980/1/2",)}
+    assert out["Cat Poe"].phones[0].value == "617-555-0102 x5"  # syncing rewrites nothing
+    go(s, "--apply", *argv)
+    assert s.backups == 1  # nothing left to do
+
+
+def test_one_way_after_two_way_never_deletes(paths):
+    s = RunStore()
+    s.seed("I", "Ann", "Lee", ["6175550100"])
+    s.seed("I", "Bob", "Ray", ["6175550101"])
+    go(s, "--apply")
+    s.data["G"].popitem()
+    go(s, "--apply", "--direction", "to-google")
+    assert len(s.data["I"]) == len(s.data["G"]) == 2
+    go(s, "--apply")  # the two-way sync picks up again without a deletion
+    assert len(s.data["I"]) == len(s.data["G"]) == 2
+
+
+def test_skipped_changes_are_left_for_next_time(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.s.seed("I", "Bob", "Ray", ["6175550101"])
+    w.settled()
+    g = next(i for i, c in w.s.data["G"].items() if c.display == "Ann Lee")
+    del w.s.data["G"][g]
+    plan = w.plan()
+    assert len(plan.deletes) == 1
+    for p in plan.pairs:
+        p.skip = True
+    assert not plan.has_changes
+    sc.apply_plan(plan, w.s, CONTAINERS, w._save)
+    assert w.names("I") == ["Ann Lee", "Bob Ray"]
+    assert len(w.plan().deletes) == 1  # still offered, not forgotten
+
+
 def test_background_mode_must_be_explicit():
     with pytest.raises(SystemExit):
         sc.parse_args(["--scheduled"])
     with pytest.raises(SystemExit):
         sc.parse_args(["--apply", "--dry-run"])
+    for other in (["--direction", "to-google"], ["--apply", "--scheduled"]):
+        with pytest.raises(SystemExit):
+            sc.parse_args(["--standardize", *other])
 
 
 def test_summary_counts(w):
@@ -468,9 +577,14 @@ def test_summary_counts(w):
     lines = []
     sc.report(w.plan(), lines.append, dry_run=True)
     tail = {l[2:40].strip(): int(l[40:]) for l in lines[lines.index("Summary") + 1:]}
+    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (1, 2)
+    assert tail["Phone numbers to give +1 in iCloud"] == tail["Extensions to fix in iCloud"] == 0
+    lines.clear()
+    sc.report(w.plan(sc.STANDARDIZE), lines.append, dry_run=True)
+    tail = {l[2:40].strip(): int(l[40:]) for l in lines[lines.index("Summary") + 1:]}
     assert tail["Phone numbers to give +1 in iCloud"] == 2
     assert tail["Extensions to fix in iCloud"] == 1
-    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (1, 2)
+    assert (tail["Contacts to add to iCloud"], tail["Contacts to add to Google"]) == (0, 0)
     assert tail["Contacts to delete from iCloud"] == 0
     assert tail["Numbers left without a country code"] == 1
     assert any(l.startswith("SKIP    Bob Ray: 612 345 678") for l in lines)
@@ -520,10 +634,42 @@ def test_apple_update_keeps_labels_and_untouched_values(apple):
     out = saved[0].updatedContacts()
     out = (out.allObjects() if hasattr(out, "allObjects") else out)[0]
     assert [(v.label(), v.value().stringValue()) for v in out.phoneNumbers()] == [
-        (apple.C.CNLabelPhoneNumberMobile, "+16175550118"), ("boat", "+34 612345678")]
+        (apple.C.CNLabelPhoneNumberMobile, "+16175550118"), ("boat", "+34612345678")]
     assert out.phoneNumbers()[1].identifier() == m.phoneNumbers()[1].identifier()
     assert [v.value() for v in out.emailAddresses()] == ["ann@x.com", "new@x.com"]
     assert out.organizationName() == "Acme" and out.givenName() == "Ann"
+
+
+def test_apple_update_fills_in_missing_details(apple):
+    C, source = apple.C, apple_card(apple.C)
+    b = C.NSDateComponents.alloc().init() if hasattr(C, "NSDateComponents") else None
+    if b is not None:
+        b.setMonth_(3)
+        b.setDay_(4)
+        source.setBirthday_(b)
+    target = C.CNMutableContact.alloc().init()
+    target.setGivenName_("Ann")
+    addr = C.CNMutablePostalAddress.alloc().init()
+    addr.setStreet_("1 Main St.")
+    addr.setCity_("Boston")
+    target.setPostalAddresses_([C.CNLabeledValue.labeledValueWithLabel_value_("home", addr)])
+    old, src = apple._to_contact(target), apple._to_contact(source)
+    old.extras, src.extras = apple._extras(target), apple._extras(source)
+    assert src.extras["imageData"] == ("photo",) and src.extras["postalAddresses"] == ("madrid",)
+    if b is not None:
+        assert src.extras["birthday"] == ("-/3/4",)
+    new = replace(old, extras=sc._add_missing_extras(old, src))
+    assert "add address" in sc.describe(old, new) and "add photo" in sc.describe(old, new)
+    saved = []
+    apple._save = saved.append
+    apple._full_card = lambda cid: apple.objects.get(cid, source)
+    apple.update(old, new, src.id)
+    out = saved[0].updatedContacts()
+    out = (out.allObjects() if hasattr(out, "allObjects") else out)[0]
+    assert [v.value().city() for v in out.postalAddresses()] == ["Boston", "Madrid"]
+    assert bytes(out.imageData()) == bytes(source.imageData())
+    if b is not None:
+        assert (out.birthday().month(), out.birthday().day()) == (3, 4)
 
 
 def test_apple_copy_carries_extra_fields(apple):
@@ -543,3 +689,175 @@ def test_backup_vcard_restores_with_photo(apple):
     assert err is None and len(cards) == 1
     assert cards[0].givenName() == "Ann" and len(cards[0].phoneNumbers()) == 2
     assert bytes(cards[0].imageData()) == bytes(m.imageData())
+
+
+def test_failures_say_who_where_and_why(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550118"])
+    w.s.fail_on = {"Ann Lee"}
+    _, (f,) = w.sync()
+    assert (f.name, f.action, f.side) == ("Ann Lee", "Add", "google")
+    assert f.detail and f.detail in f.reason  # an unknown error is shown as it is
+
+
+def test_blocked_save_is_explained():
+    exc = sc.SaveError("Cocoa error 134092", "NSCocoaErrorDomain", 134092)
+    assert "has a note" in sc.explain_error(exc)
+    assert "134092" in sc.explain_error(sc.SaveError("Cocoa error 134092", "Other", 134092))
+
+
+def test_apple_error_code_is_kept(apple):
+    class Err:
+        localizedDescription = lambda self: "No."
+        domain = lambda self: "CNErrorDomain"
+        code = lambda self: 206
+
+    class Store:
+        executeSaveRequest_error_ = lambda self, req, err: (False, Err())
+    apple.store = Store()
+    with pytest.raises(sc.SaveError) as e:
+        apple._save(None)
+    assert sc.explain_error(e.value) == "This contact is read-only."
+
+
+# ---- standardizing is a task of its own
+
+def test_sync_does_not_repeat_a_number_written_another_way(w):
+    w.s.seed("I", "Ann", "Lee", ["(617) 555-0100 x307", "447400123456"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100307", "+44 7400 123456"])
+    assert not w.plan().has_changes
+
+
+def test_same_number_written_two_ways_still_matches_a_person(w):
+    w.s.seed("I", "Ann", "Lee", ["(617) 555-0100 x307"])
+    w.s.seed("G", "Ann", "", ["+16175550100"])
+    w.settled()
+    assert w.names("I") == w.names("G") == ["Ann Lee"]
+
+
+def test_standardize_changes_numbers_in_both_accounts_and_nothing_else(paths):
+    s = RunStore()
+    s.seed("I", "Ann", "Lee", ["617-555-0100"], organization="Old Co")
+    s.seed("G", "Ann", "Lee", ["6175550100"], organization="New Co")
+    s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    s.seed("G", "Cat", "Poe", ["617-555-0102"])
+    go(s, "--standardize")
+    assert not s.backups
+    go(s, "--apply", "--standardize")
+    seen = {b: {(c.display, c.organization, c.phones[0].value) for c in s.data[b].values()}
+            for b in "IG"}
+    assert seen == {
+        "I": {("Ann Lee", "Old Co", "+16175550100"), ("Bob Ray", "", "+16175550101")},
+        "G": {("Ann Lee", "New Co", "+16175550100"), ("Cat Poe", "", "+16175550102")}}
+    assert s.backups == 1 and not sc.STATE_PATH.exists()
+
+
+def test_a_blocked_card_does_not_hold_up_the_other_account(w):
+    a = w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    w.s.seed("G", "Ann", "Lee", ["6175550100"])
+    real = w.s.update
+
+    def update(old, new, source_id=None):
+        if old.id == a:
+            raise RuntimeError("blocked")
+        real(old, new, source_id)
+    w.s.update = update
+    (f,) = w.standardize()
+    assert f.side == "icloud" and w.phones("G") == ["+16175550100"]
+    assert not w.plan().has_changes  # the difference in writing is not a reason to sync
+
+
+@pytest.mark.parametrize("keep,gone", ["IG", "GI"])
+def test_deletion_still_carries_over_after_standardizing(w, keep, gone):
+    """Rewriting a number must not look like the user editing the card."""
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100 x5"])
+    w.s.seed("G", "Ann", "Lee", ["61755501005"])
+    w.s.seed("I", "Bob", "Ray", ["6175550101"])
+    w.settled()
+    cid = next(i for i, c in w.s.data[gone].items() if c.display == "Ann Lee")
+    del w.s.data[gone][cid]
+    w.settled()
+    assert w.names(keep) == w.names(gone) == ["Bob Ray"]
+
+
+def test_a_number_edited_since_the_sync_is_still_an_edit(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.settled()
+    (cid, _), = w.s.data["I"].items()
+    w.s.edit("I", cid, phones=[Item("2125550199")])
+    w.standardize()
+    w.settled()
+    assert w.phones("I") == w.phones("G") == ["+12125550199"]
+
+
+# ---- contacts without a phone or email
+
+@pytest.mark.parametrize("direction", sc.DIRECTIONS)
+def test_contacts_without_phone_or_email_are_ignored(w, direction):
+    w.s.seed("I", "Ann", "Lee", [], organization="Acme")
+    w.s.seed("G", "Bob", "Ray")
+    w.s.seed("I", "Cat", "Poe", [], nickname="C")  # in both, and different
+    w.s.seed("G", "Cat", "Poe", [], nickname="Kit")
+    w.s.seed("I", "Dan", "")
+    w.s.seed("G", "Dan", "")
+    plan = w.plan(direction)
+    assert not plan.has_changes and not plan.warnings and not plan.separate
+    assert len(plan.ignored) == 6
+
+
+def test_empty_card_is_filled_in_rather_than_duplicated(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.s.seed("G", "Ann", "Lee")
+    w.settled()
+    assert w.names("G") == ["Ann Lee"] and w.phones("G") == ["+16175550100"]
+
+
+def test_emptied_card_never_deletes_its_partner(w):
+    w.s.seed("I", "Ann", "Lee", ["6175550100"])
+    w.settled()
+    (i, _), = w.s.data["I"].items()
+    w.s.edit("I", i, phones=[])
+    w.settled()  # removing the number carries over; the cards stay
+    assert w.names("I") == w.names("G") == ["Ann Lee"]
+    w.s.data["G"].clear()
+    w.s.seed("G", "Bob", "Ray", ["6175550101"])
+    assert not w.plan().deletes
+
+
+def test_contents_shows_what_a_card_holds():
+    c = Contact(organization="Acme", job_title="CEO",
+                extras={"imageData": ("photo",), "postalAddresses": ("1 main st",)})
+    assert sc.contents(c) == "organization: Acme; job title: CEO; address: 1 main st; photo"
+    assert "note" in sc.contents(Contact())
+
+
+def test_log_says_what_was_saved_and_why_the_rest_failed(w, caplog):
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    w.s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    w.s.seed("G", "Cat", "Poe", ["617-555-0102"])
+    real = w.s.update
+
+    def update(old, new, source_id=None):
+        if new.display == "Ann Lee":
+            raise sc.SaveError("Cocoa error", "NSCocoaErrorDomain", 134092)
+        real(old, new, source_id)
+    w.s.update = update
+    with caplog.at_level("INFO", logger=sc.log.name):
+        w.standardize()
+    text = caplog.text
+    assert "SAVED   [iCloud] update Bob Ray" in text and "SAVED   [Google] update Cat Poe" in text
+    assert "FAILED  [iCloud] update Ann Lee" in text and "NSCocoaErrorDomain 134092" in text
+    assert "RESULT  iCloud: 1 saved, 1 failed" in text and "RESULT  Google: 1 saved, 0 failed" in text
+    assert "REASON  1 x Blocked by macOS" in text
+
+
+def test_a_change_the_server_undoes_is_reported(w):
+    w.s.seed("I", "Ann", "Lee", ["617-555-0100"])
+    b = w.s.seed("I", "Bob", "Ray", ["617-555-0101"])
+    plan = w.plan(sc.STANDARDIZE)
+    sc.apply_standardize(plan, w.s, CONTAINERS, w.state, w._save)
+    cards = lambda: [list(w.s.data[x].values()) for x in "IG"]
+    assert sc.not_kept(plan, *cards()) == []
+    w.s.edit("I", b, phones=[Item("617-555-0101")])
+    (f,) = sc.not_kept(plan, *cards())
+    assert f.name == "Bob Ray" and "changed it back" in f.reason
+    assert f.detail == "expected +16175550101; found 617-555-0101"
