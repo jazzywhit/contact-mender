@@ -744,6 +744,7 @@ def report(plan, emit, dry_run=False):
 # --------------------------------------------------------------- applying
 
 BLOCKED = 134092
+UNFINISHED = "Contact Mender (unfinished)"  # the company on a card that is about to be filled in
 
 
 class SaveError(Exception):
@@ -773,15 +774,19 @@ class Failure:
     code: int = 0  # Apple's error code, if there is one
     pair: object = field(default=None, repr=False)  # the PairPlan it belongs to
     noted: bool = False  # not tried yet, because the contact is known to have a note
+    partial: bool = False  # saved, but without every detail
 
     @property
     def blocked(self):
         """Refused by macOS, but the Contacts app itself may be able to do it."""
-        return self.code == BLOCKED and self.action == "Update"
+        return self.code == BLOCKED and self.action in ("Update", "Add")
 
 
-def explain_error(exc):
+def explain_error(exc, action=""):
     """Say in plain words why a change failed."""
+    if action == "Add" and getattr(exc, "code", 0) == BLOCKED:
+        return ("macOS refused to add this contact, probably because the same person has a note in "
+                "the other account.")
     if isinstance(exc, HasNote):
         return "Has a note, so only the Contacts app can change it."
     known = {
@@ -829,7 +834,7 @@ def apply_plan(plan, store, containers, save_state, progress=lambda done, total:
             except Exception as exc:  # keep going; one bad card must not block the rest
                 side = p.delete or getattr(exc, "side", SIDES[0])
                 action = "Delete" if p.delete else "Update" if p.old[side] else "Add"
-                f = Failure(p.display, side, action, explain_error(exc), str(exc),
+                f = Failure(p.display, side, action, explain_error(exc, action), str(exc),
                             p.old[side].id if p.old[side] else "", getattr(exc, "code", 0), p,
                             isinstance(exc, HasNote))
                 failures.append(f)
@@ -882,7 +887,7 @@ def not_kept(plan, icloud, google):
     out = []
     for p in plan.pairs:
         for side in p.saved:
-            if p.delete or not p.old[side]:
+            if p.delete or not p.old[side] or p.new[side] is None:
                 continue  # a new card's id is not known here
             card = now.get(p.old[side].id)
             values = lambda c: Counter(i.value for i in c.phones + c.emails)
@@ -1190,6 +1195,104 @@ class AppleStore:
         req.addContact_toContainerWithIdentifier_(m, container_id)
         self._save(req)
         return str(m.identifier())
+
+    @staticmethod
+    def _detail(prop, value, label=""):
+        """One extra detail as plain data for the Contacts app, or None if it can't set that."""
+        text = lambda v: str(v or "")
+        out = {"prop": prop, "label": text(label)}
+        if prop == "postalAddresses":
+            return out | {"kind": "address", "parts": {
+                k: text(v) for k, v in (
+                    ("street", value.street()), ("city", value.city()), ("state", value.state()),
+                    ("zip", value.postalCode()), ("country", value.country()),
+                    ("countryCode", value.ISOCountryCode())) if v}}
+        if prop == "urlAddresses":
+            return out | {"kind": "item", "list": "urls", "type": "Url", "value": text(value)}
+        if prop == "contactRelations":
+            return out | {"kind": "item", "list": "relatedNames", "type": "RelatedName",
+                          "value": text(value.name())}
+        if prop == "socialProfiles":
+            return out | {"kind": "social", "parts": {
+                k: text(v) for k, v in (("serviceName", value.service()),
+                                        ("userName", value.username()),
+                                        ("url", value.urlString())) if v}}
+        if prop in ("birthday", "dates"):
+            day = [int(value.year()), int(value.month()), int(value.day())]
+            if not all(0 < n < 9999 for n in day):
+                return None  # without a year, which the Contacts app can't be given
+            return out | {"kind": prop, "day": day}
+        fields = {"previousFamilyName": "maidenName", "phoneticGivenName": "phoneticFirstName",
+                  "phoneticMiddleName": "phoneticMiddleName",
+                  "phoneticFamilyName": "phoneticLastName"}
+        if prop in fields:
+            return out | {"kind": "field", "name": fields[prop], "value": text(value)}
+        return None
+
+    def details(self, old, new, source_id):
+        """The extra details that new has and old lacks, for the Contacts app.
+
+        One that it can't set is only {"prop": name}.
+        """
+        if old.extras == new.extras:
+            return []
+        source, out = self._full_card(source_id), []
+        for prop, keys in new.extras.items():
+            missing = set(keys) - set(old.extras.get(prop, ()))
+            if not missing:
+                continue
+            value = getattr(source, prop)()
+            if prop not in MULTI_EXTRAS:
+                out.append(self._detail(prop, value) or {"prop": prop})
+                continue
+            for v in value:
+                k = self._extra_key(v.value())
+                if k in missing:
+                    missing.discard(k)
+                    out.append(self._detail(prop, v.value(), v.label()) or {"prop": prop})
+        return out
+
+    def add_empty(self, source_id, container_id):
+        """Add a card that says nothing about who it is, for the Contacts app to fill in.
+
+        macOS can refuse to add someone whose card in the other account has a note. Details that the
+        Contacts app can't set, like the photo, go in now. Returns (the card, details to add).
+        """
+        source, details = self._full_card(source_id), []
+        m = self.C.CNMutableContact.alloc().init()
+        m.setOrganizationName_(UNFINISHED)
+        for prop in self.extra_props:
+            value = getattr(source, prop)()
+            if value is None or (hasattr(value, "__len__") and not len(value)):
+                continue
+            if prop not in MULTI_EXTRAS:
+                d = self._detail(prop, value)
+                details.append(d) if d else self._set(m, prop, value)
+                continue
+            kept = []
+            for v in value:
+                d = self._detail(prop, v.value(), v.label())
+                if d:
+                    details.append(d)
+                else:
+                    kept.append(self.C.CNLabeledValue.labeledValueWithLabel_value_(
+                        v.label(), v.value()))
+            if kept:
+                self._set(m, prop, kept)
+        req = self.C.CNSaveRequest.alloc().init()
+        req.addContact_toContainerWithIdentifier_(m, container_id)
+        self._save(req)
+        cid = str(m.identifier())
+        return Contact(id=cid, name=("",) * 5, organization=UNFINISHED), details
+
+    def remove_empty(self, card):
+        """Take back a card from add_empty that could not be filled in."""
+        found = self._full_card(card.id)
+        if str(found.organizationName()) != UNFINISHED:
+            raise RuntimeError("the new card is no longer empty")
+        req = self.C.CNSaveRequest.alloc().init()
+        req.deleteContact_(found.mutableCopy())
+        self._save(req)
 
     def delete(self, old):
         req = self.C.CNSaveRequest.alloc().init()

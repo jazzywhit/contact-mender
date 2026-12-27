@@ -8,8 +8,9 @@ import ctypes
 import json
 import subprocess
 import time
+from dataclasses import replace
 
-from contact_mender import SCALARS, SyncError
+from contact_mender import EXTRA_NAMES, SCALARS, SyncError
 
 NAME_FIELDS = ("title", "firstName", "middleName", "lastName", "suffix")
 SCALAR_FIELDS = dict(zip(SCALARS, ("nickname", "organization", "jobTitle", "department")))
@@ -88,7 +89,43 @@ function change(app, job) {
     try { app.save(); } catch (ignored) {}
     throw e;
   }
-  return JSON.stringify({before: before, after: note()});
+
+  // Extra details come after, one by one, so that one the app won't take doesn't undo the rest.
+  const flat = v => clean(v).replace(/\s+/g, ' ');
+  const sameDay = (v, d) => v instanceof Date &&
+    v.getFullYear() === d[0] && v.getMonth() + 1 === d[1] && v.getDate() === d[2];
+  const noon = d => new Date(d[0], d[1] - 1, d[2], 12);
+  const routes = {
+    address: d => {
+      const key = d.parts.street ? 'street' : d.parts.city ? 'city' : 'country';
+      return {has: () => person.addresses[key]().map(flat).includes(flat(d.parts[key])),
+              add: () => person.addresses.push(app.Address(
+                Object.assign({label: d.label || 'other'}, d.parts)))}; },
+    item: d => ({has: () => person[d.list].value().map(flat).includes(flat(d.value)),
+                 add: () => person[d.list].push(app[d.type]({label: d.label || 'other', value: d.value}))}),
+    social: d => {
+      const key = d.parts.userName ? 'userName' : 'url';
+      return {has: () => person.socialProfiles[key]().map(flat).includes(flat(d.parts[key])),
+              add: () => person.socialProfiles.push(app.SocialProfile(d.parts))}; },
+    dates: d => ({has: () => person.customDates.value().some(v => sameDay(v, d.day)),
+                  add: () => person.customDates.push(app.CustomDate(
+                    {label: d.label || 'other', value: noon(d.day)}))}),
+    birthday: d => ({has: () => sameDay(person.birthDate(), d.day),
+                     add: () => { person.birthDate = noon(d.day); }}),
+    field: d => ({has: () => clean(person[d.name]()) === clean(d.value),
+                  add: () => { person[d.name] = d.value; }}),
+  };
+  const left = [];
+  for (const d of job.details || []) {
+    try {
+      const route = routes[d.kind](d);
+      if (route.has()) continue;
+      route.add();
+      app.save();
+      if (!route.has()) throw new Error('not kept');
+    } catch (e) { left.push(d.prop); }
+  }
+  return JSON.stringify({before: before, after: note(), left: left});
 }
 """
 # Which contacts have a note. The script returns ids only, never the notes. Any contact missing from
@@ -119,12 +156,16 @@ function run() {
 """
 
 
-def make_job(old, new):
-    """The change from old to new, in the Contacts app's terms."""
-    if old.extras != new.extras:
-        raise NotSupported("Has a note, and this change adds an address, photo or similar. "
-                           "Edit it in Contacts.")
-    job = {"id": old.id, "change": [], "add": [], "fields": []}
+def names(details):
+    """"photo and address", for a message."""
+    found = list(dict.fromkeys(EXTRA_NAMES.get(d["prop"], "other details") for d in details))
+    return " and ".join([", ".join(found[:-1]), found[-1]] if len(found) > 1 else found)
+
+
+def make_job(old, new, details=()):
+    """The change from old to new, in the Contacts app's terms. details is from the store."""
+    job = {"id": old.id, "change": [], "add": [], "fields": [],
+           "details": [d for d in details if "kind" in d]}
     for kind in ("phones", "emails"):
         after = {i.uid: i for i in getattr(new, kind) if i.uid}
         for i in getattr(old, kind):
@@ -139,6 +180,9 @@ def make_job(old, new):
     pairs = [*zip(NAME_FIELDS, old.name, new.name),
              *((SCALAR_FIELDS[f], getattr(old, f), getattr(new, f)) for f in SCALARS)]
     job["fields"] = [{"name": n, "old": a, "new": b} for n, a, b in pairs if a != b]
+    if details and not any(job[k] for k in ("change", "add", "fields", "details")):
+        raise NotSupported(f"Has a note, so the app can't add the {names(details)}. Add it in "
+                           "Contacts.")
     return job
 
 
@@ -176,10 +220,24 @@ class ContactsApp:
     def __init__(self):
         self.opened = False
 
-    def update(self, old, new):
-        """Make the change. Returns the contact's note: {"before": text, "after": text}."""
-        job = make_job(old, new)
-        return self.when_loaded(lambda: self.run(job))
+    def update(self, old, new, details=()):
+        """Make the change. Returns {"before": note, "after": note, "left": what was left out}."""
+        job = make_job(old, new, details)
+        done = self.when_loaded(lambda: self.run(job))
+        left = [d for d in details if "kind" not in d] + [{"prop": p} for p in done.get("left", ())]
+        return done | {"left": names(left) if left else ""}
+
+    def fill(self, card, new, details):
+        """Fill in a card that was just added. It can take a moment to show up in Contacts."""
+        plain = lambda items: [replace(i, uid="") for i in items]
+        new = replace(new, id=card.id, phones=plain(new.phones), emails=plain(new.emails))
+        for wait in (1, 1, 2, 3, 0):
+            try:
+                return self.update(card, new, details)
+            except ContactsAppError as exc:
+                if "not found" not in str(exc) or not wait:
+                    raise
+                time.sleep(wait * self.poll * 2)
 
     def access(self, ask=False):
         """Whether we may control Contacts: "on", "off", or "ask" if macOS has not asked yet."""
@@ -247,6 +305,6 @@ class ContactsApp:
             raise NoteChanged(note)
         return note
 
-    def show(self, card):
+    def show(self, card_id):
         """Open a contact in the Contacts app, in front."""
-        subprocess.run(["/usr/bin/open", f"addressbook://{card.id}"], check=False)
+        subprocess.run(["/usr/bin/open", f"addressbook://{card_id}"], check=False)

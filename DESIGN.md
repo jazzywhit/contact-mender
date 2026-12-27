@@ -83,6 +83,8 @@ side, and the app asks if the contact looks right.
 | The number of slow changes and the time appear before applying. | Our choice: no surprise in the middle of a run. |
 | The slow stage shows real progress and has a Stop button. | [Progress indicators](https://developer.apple.com/design/human-interface-guidelines/progress-indicators): let people judge how long is left, and halt when it is safe. |
 | Only a person's "Looks Right" unlocks the rest the first time. | Our choice: notes can't be restored from our backups. |
+| A detail that can't be added is left out and listed, and the rest is saved. | Our choice: one photo shouldn't hold back a phone number. |
+| A refused new contact is added as an empty card, filled in by the Contacts app, and deleted again if that fails. | Our choice: never leave a half-made contact without saying so. |
 | Each note is compared before and after, and a difference stops the run. | Our choice, for the same reason. |
 | One question on each screen, with the main button last. The list is behind "Show List". | [Layout](https://developer.apple.com/design/human-interface-guidelines/layout): progressive disclosure. |
 

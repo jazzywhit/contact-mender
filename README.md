@@ -180,8 +180,13 @@ They are readable only by your Mac user.
   macOS refuses any others, probably because of an empty note, they go the same way.
   The first time, you try one contact and check that its note is the same as before. To see that
   step again, delete `~/.contact_mender_contacts_app`. Notes are read only to find and compare them,
-  and never logged or saved. This route can't add addresses or photos, or remove a number. If the
+  and never logged or saved. This route can't add photos, chat accounts or dates without a year, or remove a
+  number. The app saves the rest and lists what was left out. If the
   sync deletes a contact, its note goes too.
+- **macOS can refuse a new contact** if the same person has a note in the other account. The app then
+  adds an empty card and has the Contacts app fill it in. If that fails, it deletes the empty card. If
+  the app is interrupted right then, you may find one called "Contact Mender (unfinished)", which is
+  safe to delete.
 - **The app needs two permissions:** Contacts, and control of the Contacts app (Automation). It asks
   for both when it opens. When you run it from source, macOS lists them under your terminal.
 - Photos, addresses, birthdays, links and labels are copied when a card is created in the

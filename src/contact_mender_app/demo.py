@@ -2,7 +2,8 @@
 import time
 from dataclasses import replace
 
-from contact_mender import Contact, HasNote, Item, SaveError
+from contact_mender import BLOCKED, UNFINISHED, Contact, HasNote, Item, SaveError
+from contact_mender_app.contacts_app import names
 
 
 def _card(cid, given, family, phones=(), emails=(), **kw):
@@ -38,6 +39,7 @@ class DemoStore:
         google.append(_card("g9", "Lena", "Fox", organization="Fox Design",
                             extras={"imageData": ("photo",)}))
         self.noted = set()
+        self.refused = set()  # cards whose copy macOS refuses to add to the other account
         self.blocked = set()
         if blocked:  # someone whose card macOS refuses to save, to show a failure
             icloud.append(_card("i8", "Jonah", "Weiss", ["(617) 555-0108"], ["jonah@example.com"]))
@@ -71,6 +73,8 @@ class DemoStore:
         time.sleep(self.delay)
 
     def add(self, new, source_id, container_id):
+        if source_id in self.refused:
+            raise SaveError("Cocoa error 134092", "NSCocoaErrorDomain", BLOCKED)
         self._next += 1
         cid = f"n{self._next}"
         self._keep(container_id, cid, new)
@@ -88,6 +92,19 @@ class DemoStore:
         """What the Contacts app would do for a blocked card."""
         box = next(b for b in self.data if old.id in self.data[b])
         self._keep(box, old.id, new)
+
+    def details(self, old, new, source_id):
+        return [{"prop": p} | ({} if p == "imageData" else {"kind": "demo"})
+                for p, keys in new.extras.items() if set(keys) - set(old.extras.get(p, ()))]
+
+    def add_empty(self, source_id, container_id):
+        self._next += 1
+        card = Contact(id=f"n{self._next}", name=("",) * 5, organization=UNFINISHED)
+        self.data[container_id][card.id] = card
+        return card, []
+
+    def remove_empty(self, card):
+        self.delete(card)
 
     def delete(self, old):
         for cards in self.data.values():
@@ -108,10 +125,15 @@ class DemoContactsApp:
         self.store = store
         self.notes = {"i8": "Met at the design fair in May.\nPrefers email."}
 
-    def update(self, old, new):
-        self.store.fix(old, new)
+    def update(self, old, new, details=()):
+        left = [d for d in details if "kind" not in d]
+        self.store.fix(old, replace(new, extras={
+            k: v for k, v in new.extras.items() if k not in [d["prop"] for d in left]}))
         note = self.notes.get(old.id, "")
-        return {"before": note, "after": note}
+        return {"before": note, "after": note, "left": names(left) if left else ""}
+
+    def fill(self, card, new, details):
+        return self.update(card, new, details)
 
     def with_notes(self, ids):
         return set(ids) & set(self.notes), 0
@@ -119,5 +141,5 @@ class DemoContactsApp:
     def access(self, ask=False):
         return "on"
 
-    def show(self, card):
+    def show(self, card_id):
         pass

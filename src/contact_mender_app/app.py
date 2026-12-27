@@ -670,8 +670,14 @@ class ContactMender(toga.App):
                 *([column(*follow_up, width=640, margin_top=24)] if follow_up else [])))
             return
         self.failed_table = ListTable("failed", failure_rows(failures))
+        partial = sum(f.partial for f in failures)
+        result = f"{saved:,} saved"
+        if partial:
+            result += f", {partial:,} without every detail"
+        if len(failures) > partial:
+            result += f", {len(failures) - partial:,} not saved"
         self.go("results", column(
-            row(column(heading(f"{saved:,} saved, {len(failures):,} not saved"),
+            row(column(heading(result),
                        quiet(f"{TITLES[task]}. Both accounts were backed up first.",
                              margin_top=6), flex=1), *buttons, gap=8, align_items=CENTER),
             column(self.failed_table, flex=1, margin_top=16), *follow_up, flex=1, margin=24))
@@ -686,6 +692,11 @@ class ContactMender(toga.App):
         out = []
         if noted:
             out.append(f"{noted:,} {'has a note' if noted == 1 else 'have notes'}.")
+        new = sum(f.action == "Add" for f in failures)
+        other -= new
+        if new:
+            out.append(f"{new:,} new contact{' was' if new == 1 else 's were'} refused, probably "
+                       "because of a note in the other account.")
         if other:
             out.append(f"{other:,} couldn't be saved the quick way, probably because of an empty "
                        "note.")
@@ -721,7 +732,9 @@ class ContactMender(toga.App):
         return ", ".join(f"{n:,} in {name}" for n, name in counts if n)
 
     def show_try(self, widget=None, **kwargs):
-        choices = sorted(self.blocked(), key=lambda f: (f.name.casefold(), f.side))
+        # A new contact has no note to compare, so offer those only if there is nothing else.
+        blocked = self.blocked()
+        choices = sorted([f for f in blocked if f.action == "Update"] or blocked, key=lambda f: (f.name.casefold(), f.side))
         self.pick = toga.Selection(
             items=[{"label": f"{f.name} ({engine.LABEL[f.side]})", "failure": f} for f in choices],
             accessor="label", width=360, on_change=self.describe_try)
@@ -756,7 +769,7 @@ class ContactMender(toga.App):
         note = self.session.note
         if note and note["before"] != note["after"]:
             self.show_check(f, changes, problem)
-        elif any(f is other for other in self.results[2]) or lost:
+        elif (not f.partial and any(f is other for other in self.results[2])) or lost:
             reason = problem or (lost[0].reason if lost else f.reason)
             self.show_try_failed(f, reason)
         else:
@@ -792,7 +805,7 @@ class ContactMender(toga.App):
 
     def opener(self, f):
         async def show(widget, **kwargs):
-            await in_thread(self.session.contacts_app.show, f.pair.old[f.side])
+            await in_thread(self.session.contacts_app.show, f.card_id)
         return show
 
     def stopper(self, f, changes):
@@ -814,7 +827,8 @@ class ContactMender(toga.App):
             f"{f.name} couldn't be changed", paragraph(reason, margin_top=12),
             quiet("No other contact was tried.", margin_top=8),
             others=[toga.Button("Show List", on_press=self.show_results),
-                    toga.Button("Open in Contacts", on_press=self.opener(f))],
+                    *([toga.Button("Open in Contacts", on_press=self.opener(f))]
+                      if f.card_id else [])],
             buttons=[toga.Button("Not Now", on_press=self.back),
                      *([mac.primary(toga.Button("Try Again\u2026", on_press=self.show_try))]
                        if again else [])]))
@@ -889,7 +903,7 @@ class ContactMender(toga.App):
 
     async def lost_changes(self, plan, failures):
         """Saved changes that a fresh scan does not show. They can take a moment to appear."""
-        known = {(f.card_id, f.side) for f in failures}
+        known = {(f.card_id, f.side) for f in failures if not f.partial}
         for wait in (0, 1, 1):
             if wait:
                 self.busy = True

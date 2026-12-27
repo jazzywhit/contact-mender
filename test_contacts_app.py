@@ -115,8 +115,8 @@ def test_removals_and_photos_are_refused():
     old = card(["1", "2"])
     with pytest.raises(ca.NotSupported, match="removes"):
         ca.make_job(old, replace(old, phones=old.phones[:1]))
-    with pytest.raises(ca.NotSupported, match="photo"):
-        ca.make_job(old, replace(old, extras={"imageData": ("photo",)}))
+    with pytest.raises(ca.NotSupported, match="can't add the photo"):
+        ca.make_job(old, old, [{"prop": "imageData"}])
 
 
 @pytest.mark.parametrize("stderr,error,text", [
@@ -166,14 +166,14 @@ def test_it_stops_when_not_allowed_or_failing_again_and_again(s):
     plan = s.plan("standardize")
     failures = s.apply(plan, "standardize")
 
-    def no(old, new):
+    def no(old, new, details=()):
         raise SyncError("not allowed")
     s.contacts_app.update = no
     with pytest.raises(SyncError, match="not allowed"):
         s.fix_blocked(plan, "standardize", list(failures), failures)
     assert len(failures) == 2 and all(f.blocked for f in failures)  # can be tried again
 
-    def broken(old, new):
+    def broken(old, new, details=()):
         raise ca.ContactsAppError("broken")
     s.contacts_app.update = broken
     with pytest.raises(SyncError, match="5 failures"):
@@ -201,6 +201,7 @@ def test_waits_once_for_contacts_to_load(monkeypatch):
         tries.append(job)
         if len(tries) == 1:
             raise ca.ContactsAppError("The contact was not found in the Contacts app.")
+        return {"before": "", "after": ""}
     app.run = run
     old = card(["617-555-0100"])
     app.update(old, change_first(old, "+16175550100"))
@@ -215,7 +216,7 @@ def test_the_note_is_compared_and_a_difference_stops_everything(monkeypatch, s):
     monkeypatch.setattr(ca.subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(
         args, 0, next(answers) if "osascript" in args[0] else "", ""))
     app = ca.ContactsApp()
-    assert app.update(old, new) == {"before": "Hi", "after": "Hi"}
+    assert app.update(old, new) == {"before": "Hi", "after": "Hi", "left": ""}
     with pytest.raises(ca.NoteChanged, match="note is different"):
         app.update(old, new)
 
@@ -223,7 +224,7 @@ def test_the_note_is_compared_and_a_difference_stops_everything(monkeypatch, s):
     failures = s.apply(plan, "standardize")
     tried = []
 
-    def changed(old, new):
+    def changed(old, new, details=()):
         tried.append(old.id)
         raise ca.NoteChanged({"before": "Hi", "after": ""})
     s.contacts_app.update = changed
@@ -240,7 +241,8 @@ def test_the_real_script_returns_the_note():
         f"change(fakeApp(state), {json.dumps(ca.make_job(old, change_first(old, '2')))});")
     out = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", js],
                          capture_output=True, text=True, timeout=30)
-    assert json.loads(out.stdout) == {"before": "Two\nlines", "after": "Two\nlines"}, out.stderr
+    assert json.loads(out.stdout) == {
+        "before": "Two\nlines", "after": "Two\nlines", "left": []}, out.stderr
 
 
 def test_a_long_run_can_be_stopped(s):
@@ -347,3 +349,170 @@ def test_only_missing_permissions_are_asked_for(s):
 def test_duration():
     from contact_mender_app.session import duration
     assert duration(3) == "about 1 minute" and duration(415) == "about 14 minutes"
+
+
+# ---- extra details, and new contacts that macOS refuses
+
+DETAILS_FAKE = r"""
+const box = (name, make) => new Proxy([], {get: (_, k) => {
+  if (k === 'push') return x => { if (state.refuse !== name) state[name].push(x); };
+  return () => state[name].map(x => x[k] === undefined ? null : x[k]); }});
+const person = new Proxy({}, {
+  get: (_, k) => ['phones', 'emails', 'addresses', 'urls', 'relatedNames', 'socialProfiles',
+                  'customDates'].includes(k) ? box(k) : () => k in state ? state[k] : null,
+  set: (_, k, v) => { state[k] = v; return true; }});
+const same = x => x;
+const app = {people: {byId: () => person}, Phone: same, Email: same, Address: same, Url: same,
+             RelatedName: same, SocialProfile: same, CustomDate: same, save: () => {}};
+"""
+
+
+def test_details_are_added_once_and_one_failure_does_not_undo_the_rest():
+    address = {"prop": "postalAddresses", "kind": "address", "label": "home",
+               "parts": {"street": "1 Main St\nApt 2", "city": "Boston"}}
+    details = [
+        address, address,
+        {"prop": "urlAddresses", "kind": "item", "list": "urls", "type": "Url", "label": "",
+         "value": "https://example.com"},
+        {"prop": "contactRelations", "kind": "item", "list": "relatedNames", "type": "RelatedName",
+         "label": "friend", "value": "Bo"},
+        {"prop": "socialProfiles", "kind": "social", "parts": {"serviceName": "X", "userName": "a"}},
+        {"prop": "dates", "kind": "dates", "label": "", "day": [2010, 6, 1]},
+        {"prop": "birthday", "kind": "birthday", "day": [1984, 2, 29]},
+        {"prop": "phoneticGivenName", "kind": "field", "name": "phoneticFirstName", "value": "An"}]
+    old = card(["1"])
+    job = ca.make_job(old, change_first(old, "2"), details)
+    state = {k: [] for k in ("emails", "addresses", "urls", "relatedNames", "socialProfiles",
+                             "customDates")}
+    state |= {"phones": [{"id": "p0", "value": "1"}], "note": "keep me", "refuse": "urls"}
+    # The number is changed through person.phones[0], which this stand-in leaves out.
+    job["change"] = []
+    js = ca.CHANGE + (f"const state = {json.dumps(state)};" + DETAILS_FAKE +
+                      f"const out = change(app, {json.dumps(job)});"
+                      "JSON.stringify([JSON.parse(out), state, state.birthDate.getDate()]);")
+    out = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", js],
+                         capture_output=True, text=True, timeout=30)
+    assert not out.returncode, out.stderr
+    result, after, day = json.loads(out.stdout)
+    assert result == {"before": "keep me", "after": "keep me", "left": ["urlAddresses"]}
+    assert [len(after[k]) for k in ("addresses", "relatedNames", "socialProfiles",
+                                    "customDates")] == [1, 1, 1, 1]
+    assert day == 29 and after["phoneticFirstName"] == "An"
+
+
+def test_apple_details_become_plain_data():
+    import contact_mender as engine
+    store = engine.AppleStore()
+    C = store.C
+    a = C.CNMutablePostalAddress.alloc().init()
+    a.setStreet_("1 Main St")
+    a.setCity_("Boston")
+    day = C.CNMutableContact.alloc().init()
+    from Foundation import NSDateComponents
+    full, no_year = NSDateComponents.alloc().init(), NSDateComponents.alloc().init()
+    for d in (full, no_year):
+        d.setMonth_(5)
+        d.setDay_(2)
+    full.setYear_(1984)
+    assert store._detail("postalAddresses", a, "home")["parts"] == {
+        "street": "1 Main St", "city": "Boston"}
+    assert store._detail("birthday", full)["day"] == [1984, 5, 2]
+    assert store._detail("birthday", no_year) is None and store._detail("imageData", b"x") is None
+
+    source = day
+    source.setGivenName_("Ann")
+    source.setBirthday_(full)
+    source.setImageData_(b"photo")
+    source.setPhoneNumbers_([C.CNLabeledValue.labeledValueWithLabel_value_(
+        "", C.CNPhoneNumber.phoneNumberWithStringValue_("6175550100"))])
+    store._full_card = lambda cid: source
+    sent = []
+
+    class Request:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        def addContact_toContainerWithIdentifier_(self, m, box):
+            sent.append((m, box))
+
+    class Kit:
+        CNSaveRequest = Request
+
+        def __getattr__(self, name):
+            return getattr(C, name)
+    store.C, store._save = Kit(), lambda req: None
+    empty, details = store.add_empty("src", "G")
+    m, box = sent[0]
+    assert box == "G" and m.organizationName() == engine.UNFINISHED == empty.organization
+    assert not m.givenName() and not len(m.phoneNumbers()) and m.birthday() is None
+    assert bytes(m.imageData()) == b"photo" and [d["prop"] for d in details] == ["birthday"]
+
+
+def test_a_missing_photo_is_listed_but_the_rest_is_saved(s):
+    s.store.data["G"]["g8"].extras.update(
+        {"postalAddresses": ("1 main st boston",), "imageData": ("photo",)})
+    s.scan()
+    plan = s.plan("to-icloud", "icloud")
+    failures = s.apply(plan, "to-icloud")
+    s.fix_blocked(plan, "to-icloud", list(failures), failures)
+    (f,) = failures
+    assert f.partial and not f.blocked and "except the photo" in f.reason
+    assert "icloud" in f.pair.saved
+    assert s.store.data["I"]["i8"].extras == {"postalAddresses": ("1 main st boston",)}
+
+
+@pytest.mark.parametrize("task", ["to-google", "two-way"])
+def test_a_refused_new_contact_is_filled_in_by_the_contacts_app(s, task):
+    s.store.refused = {"i3"}
+    plan = s.plan(task)
+    failures = s.apply(plan, task)
+    (f,) = [f for f in failures if f.action == "Add"]
+    assert f.blocked and "refused to add" in f.reason
+    s.fix_blocked(plan, task, list(failures), failures)
+    assert not failures
+    (new,) = [c for c in s.store.data["G"].values() if c.display == "Chloe Park"]
+    assert new.organization == "" and [i.value for i in new.phones] == ["447400123456"]
+    s.scan()
+    assert not s.offers()[task]
+
+
+def test_an_unfinished_contact_is_taken_back(s):
+    s.store.refused = {"i3"}
+    plan = s.plan("to-google")
+    failures = s.apply(plan, "to-google")
+    (f,) = [f for f in failures if f.action == "Add"]
+    before = set(s.store.data["G"])
+
+    def broken(card, new, details):
+        raise ca.ContactsAppError("odd")
+    s.contacts_app.fill = broken
+    s.fix_blocked(plan, "to-google", [f], failures)
+    assert set(s.store.data["G"]) == before and f in failures and f.reason == "odd"
+
+    def stuck(card):
+        raise RuntimeError("no")
+    s.store.remove_empty, f.code = stuck, 134092
+    with pytest.raises(SyncError, match="unfinished"):  # say so, rather than leave it unnoticed
+        s.fix_blocked(plan, "to-google", [f], failures)
+
+
+def test_filling_in_waits_for_the_new_contact(monkeypatch):
+    app, tries = ca.ContactsApp(), []
+    app.poll = app.warm_up = 0
+    app.open = lambda: None
+
+    def run(job):
+        tries.append(job)
+        if len(tries) < 4:
+            raise ca.ContactsAppError("The contact was not found in the Contacts app.")
+        return {"before": "", "after": "", "left": []}
+    app.run = run
+    empty = Contact(id="n1", name=("",) * 5, organization="Contact Mender (unfinished)")
+    app.fill(empty, card(["1"]), [])
+    job = tries[-1]
+    assert job["id"] == "n1" and job["add"] == [{"kind": "phones", "label": "", "value": "1"}]
+    assert {"name": "organization", "old": empty.organization, "new": ""} in job["fields"]

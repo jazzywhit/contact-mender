@@ -3,7 +3,8 @@ from dataclasses import dataclass, replace
 
 import contact_mender as engine
 from contact_mender import DIRECTIONS, LABEL, SIDES, STANDARDIZE, TWO_WAY, SyncError
-from contact_mender_app.contacts_app import ContactsApp, NoteChanged, NotSupported
+from contact_mender_app.contacts_app import (
+    ContactsApp, ContactsAppError, NoteChanged, NotSupported)
 
 
 TASKS = (*DIRECTIONS[1:], TWO_WAY, STANDARDIZE)  # in the order they are offered
@@ -186,20 +187,29 @@ class Session:
         if new is None or side in p.saved or not p.writes(side) or any(
                 f.pair is p and f.side == side for f in failures):
             return
-        source = p.old[fixed.side].id
+        if p.old[fixed.side] is None:
+            return  # the other side is where the new card came from
+        source, left = p.old[fixed.side].id, ""
         try:
             if old is None:
-                self.store.add(new, source, self.containers[side])
+                try:
+                    self.store.add(new, source, self.containers[side])
+                except engine.SaveError as exc:
+                    if exc.code != engine.BLOCKED:
+                        raise
+                    left = self._add_through_app(new, source, side)["left"]
             else:
                 try:
                     self.store.update(old, new, source)
                 except engine.SaveError as exc:
                     if exc.code != engine.BLOCKED:
                         raise
-                    self.contacts_app.update(old, new)
+                    left = self.contacts_app.update(
+                        old, new, self.store.details(old, new, source))["left"]
         except Exception as exc:
+            action = "Update" if old else "Add"
             failures.append(engine.Failure(
-                p.display, side, "Update" if old else "Add", engine.explain_error(exc), str(exc),
+                p.display, side, action, engine.explain_error(exc, action), str(exc),
                 old.id if old else "", getattr(exc, "code", 0), p))
             engine.log.error("FAILED  [%s] %s: %s", LABEL[side], p.display, exc)
             if isinstance(exc, SyncError):
@@ -207,6 +217,38 @@ class Session:
         else:
             p.saved.append(side)
             engine.log.info("SAVED   [%s] %s", LABEL[side], p.display)
+            if left:
+                failures.append(engine.Failure(
+                    p.display, side, "Update" if old else "Add", self._left_out(left), "",
+                    old.id if old else "", 0, p, partial=True))
+
+    @staticmethod
+    def _left_out(left):
+        return f"Saved, except the {left}. Add it in Contacts."
+
+    def _add_through_app(self, new, source_id, side):
+        """Add an empty card, which macOS allows, and have the Contacts app fill it in."""
+        try:
+            card, details = self.store.add_empty(source_id, self.containers[side])
+        except engine.SaveError as exc:
+            raise ContactsAppError(f"macOS refused to add even an empty contact ({exc.code}). Add "
+                                   "this one in Contacts.") from exc
+        try:
+            done = self.contacts_app.fill(card, new, details)
+        except NoteChanged:
+            raise  # it was filled in
+        except Exception as exc:
+            engine.log.error("FAILED  [%s] fill in new contact: %s [%s]", LABEL[side], exc,
+                             type(exc).__name__)
+            try:
+                self.store.remove_empty(card)
+            except Exception as again:
+                engine.log.error("FAILED  [%s] remove unfinished contact: %s", LABEL[side], again)
+                raise SyncError(f"A new contact could not be finished: {exc}\n\nLook for "
+                                f"\u201c{engine.UNFINISHED}\u201d in {LABEL[side]} and delete it, "
+                                "then scan again.") from exc
+            raise
+        return done | {"id": card.id}
 
     def fix_blocked(self, plan, task, todo, failures, progress=lambda done, total: None):
         """Make blocked changes through the Contacts app. Fixed ones leave the failures list."""
@@ -221,7 +263,13 @@ class Session:
                     break
                 old, new = f.pair.old[f.side], f.pair.new[f.side]
                 try:
-                    self.note = self.contacts_app.update(old, new)
+                    source = f.pair.old[next(s for s in SIDES if s != f.side)]
+                    if old is None:
+                        self.note = self._add_through_app(new, source.id, f.side)
+                        f.card_id = self.note["id"]
+                    else:
+                        self.note = self.contacts_app.update(
+                            old, new, self.store.details(old, new, source.id) if source else [])
                 except NoteChanged as exc:
                     self.note = exc.note
                     f.code, f.reason = 0, str(exc)  # the change itself was made: don't repeat it
@@ -241,7 +289,13 @@ class Session:
                 else:
                     in_a_row = 0
                     fixed += 1
-                    failures.remove(f)
+                    if self.note["left"]:
+                        f.code, f.noted, f.partial = 0, False, True
+                        f.reason = self._left_out(self.note["left"])
+                        engine.log.info("PARTLY  [%s] %s: without the %s", LABEL[f.side], f.name,
+                                        self.note["left"])
+                    else:
+                        failures.remove(f)
                     f.pair.saved.append(f.side)
                     engine.log.info("SAVED   [%s] Contacts app %s", LABEL[f.side], f.name)
                     self._write_other_side(f, failures)
